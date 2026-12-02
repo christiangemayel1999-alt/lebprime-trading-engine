@@ -1356,13 +1356,16 @@ class LebPrimeLiveService:
         After a restart the engine rebuilds zones from history and can lose (or re-create under another id)
         a zone that still has a live broker order. Without this, a fill of that order is never trailed and
         is only closed by its original 1R stop. Rules:
-          * pending order of an orphaned zone -> cancelled;
+          * pending order of an orphaned zone -> kept while it has its stop and is younger than the zone
+            window (it is then protected once it fills), otherwise cancelled; pending order of a zone the
+            engine ended -> cancelled;
           * open position of an orphaned zone, or of a zone the engine has not activated / already closed ->
             the Trail exit is applied from the broker side (stop only tightens; a stop already through the
             price closes the position at market)."""
         owned = self._engine_owned_zones()
         for logical_symbol in self._selected_symbols():
-            entries = self.repository.broker_entries_for_symbol(logical_symbol, ("PLACING", "PENDING", "ORDER_HISTORY", "FILLED"))
+            # CANCELLED / CLOSED too: the broker is the truth, a stale row must not hide a live order or position.
+            entries = self.repository.broker_entries_for_symbol(logical_symbol, ("PLACING", "PENDING", "ORDER_HISTORY", "FILLED", "CANCELLED", "CLOSED"))
             entries = [entry for entry in entries if entry.get("mt5_order_ticket") and str(entry.get("context_key")) in owned]
             if not entries:
                 continue
@@ -1378,6 +1381,25 @@ class LebPrimeLiveService:
                     self._manage_orphan_entry(connector, entry, owned[str(entry["context_key"])], positions, open_orders, now)
                 except Exception as exc:
                     self._log("lebprime_orphan_check_failed", {"zone_id": entry.get("zone_id"), "error": str(exc)}, level="ERROR")
+
+    def _orphan_pending_cancel_reason(self, context: LiveContext, entry: dict[str, Any], pending: Any, now: datetime) -> str | None:
+        """Why a pending order of a zone the engine no longer holds must go, or None to keep it.
+
+        Kept while it still carries its stop and is younger than the zone window (the age at which the engine
+        expires an untouched zone); otherwise cancelled."""
+        if not float(self._item_value(pending, "sl", 0.0) or 0.0):
+            return "ORPHANED_NO_STOP"
+        window = int(context.engine.parameters.get("zone_window_bars", 0) or 0)
+        if window <= 0:
+            return None
+        row = self.repository.zone(str(entry["zone_id"])) or {}
+        created = row.get("created_at") or entry.get("broker_created_at")
+        if not created:
+            return "ORPHANED_UNKNOWN_AGE"
+        age = pd.Timestamp(now) - pd.Timestamp(created)
+        if age >= pd.Timedelta(minutes=window * self._timeframe_minutes(context.timeframe)):
+            return "ORPHANED_EXPIRED"
+        return None
 
     def _manage_orphan_entry(self, connector: Any, entry: dict[str, Any], zones: dict[str, ZoneRecord], positions: list[Any], open_orders: list[Any], now: datetime) -> None:
         context = self.contexts[str(entry["context_key"])]
@@ -1399,7 +1421,19 @@ class LebPrimeLiveService:
             pending = next((item for item in open_orders if str(self._item_value(item, "ticket", "") or "") == ticket), None)
             if pending is None:
                 return
-            reason = "ORPHANED_ZONE" if zone is None else f"ZONE_{zone.terminal_state}"
+            if zone is not None:
+                # The engine ended this zone (expired, cancelled, exited): its order must not fill.
+                reason = f"ZONE_{zone.terminal_state}"
+            else:
+                reason = self._orphan_pending_cancel_reason(context, entry, pending, now)
+                if reason is None:
+                    # Still a valid order with its stop at the broker: keep it. If it fills, the position is
+                    # adopted below and trailed like any other trade.
+                    if entry.get("failure_reason") != "ORPHAN_PENDING_KEPT":
+                        entry.update({"failure_reason": "ORPHAN_PENDING_KEPT", "updated_at": now.isoformat()})
+                        self.repository.upsert_broker_entry(entry)
+                        self._log("lebprime_orphan_order_kept", {"context": context.key, "zone_id": zone_id, "ticket": ticket}, level="WARNING")
+                    return
             self._log("lebprime_orphan_order_found", {"context": context.key, "zone_id": zone_id, "ticket": ticket, "reason": reason}, level="ERROR")
             self._cancel_broker_entry(context, SimpleZone(zone_id), entry, reason)
             return
