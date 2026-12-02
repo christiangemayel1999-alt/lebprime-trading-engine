@@ -1176,6 +1176,15 @@ class MT5Connector:
         point = float(self.get_symbol_spec()["point"])
         return round((float(tick.ask) - float(tick.bid)) / point, 8)
 
+    @staticmethod
+    def _history_end() -> datetime:
+        """End of an MT5 history query.
+
+        MT5 compares history ranges with broker-server time (UTC+2/+3 on most brokers). Ending the range at
+        UTC "now" hid the last 2-3 hours of fills and closes, so the bot saw them that much later. A day of
+        headroom covers any server offset and cannot include anything that has not happened yet."""
+        return utc_now() + pd.Timedelta(days=1).to_pytimedelta()
+
     def get_bot_positions(self) -> list[Any]:
         """Return current bot-managed positions for the configured symbol."""
         positions = self._call_mt5("positions_get", mt5.positions_get, symbol=self.symbol) or []
@@ -1202,13 +1211,13 @@ class MT5Connector:
     def get_bot_order_history(self, lookback_days: int = 30) -> list[Any]:
         """Return recent bot-managed order history for restart reconciliation."""
         start_time = utc_now() - pd.Timedelta(days=max(1, int(lookback_days))).to_pytimedelta()
-        orders = self._call_mt5("history_orders_get", mt5.history_orders_get, start_time, utc_now()) or []
+        orders = self._call_mt5("history_orders_get", mt5.history_orders_get, start_time, self._history_end()) or []
         return [o for o in orders if int(getattr(o, "magic", 0)) == int(self.config["mt5"]["magic_number"])]
 
     def get_bot_deal_history(self, lookback_days: int = 30) -> list[Any]:
         """Return recent bot-managed deal history for fill reconciliation."""
         start_time = utc_now() - pd.Timedelta(days=max(1, int(lookback_days))).to_pytimedelta()
-        deals = self._call_mt5("history_deals_get", mt5.history_deals_get, start_time, utc_now()) or []
+        deals = self._call_mt5("history_deals_get", mt5.history_deals_get, start_time, self._history_end()) or []
         return [d for d in deals if int(getattr(d, "magic", 0)) == int(self.config["mt5"]["magic_number"])]
 
     def find_bot_position(self, order_id: int | str | None = None, comment: str | None = None) -> Any | None:
@@ -2267,7 +2276,7 @@ class MT5Connector:
     def get_position_deals(self, ticket: int | str, opened_at: datetime | str | None) -> list[Any]:
         """Return historical deals associated with a specific position."""
         start_time = to_utc(opened_at) or (utc_now() - pd.Timedelta(days=7).to_pytimedelta())
-        deals = self._call_mt5("history_deals_get", mt5.history_deals_get, start_time, utc_now()) or []
+        deals = self._call_mt5("history_deals_get", mt5.history_deals_get, start_time, self._history_end()) or []
         return [deal for deal in deals if int(getattr(deal, "position_id", 0)) == int(ticket)]
 
     def get_position_history_bundle(
@@ -2278,8 +2287,8 @@ class MT5Connector:
     ) -> dict[str, list[Any]]:
         """Return both order and deal history for a position."""
         start_time = to_utc(opened_at) or (utc_now() - pd.Timedelta(minutes=int(lookback_minutes)).to_pytimedelta())
-        orders = self._call_mt5("history_orders_get", mt5.history_orders_get, start_time, utc_now()) or []
-        deals = self._call_mt5("history_deals_get", mt5.history_deals_get, start_time, utc_now()) or []
+        orders = self._call_mt5("history_orders_get", mt5.history_orders_get, start_time, self._history_end()) or []
+        deals = self._call_mt5("history_deals_get", mt5.history_deals_get, start_time, self._history_end()) or []
         position_id = int(ticket)
         return {
             "orders": [order for order in orders if int(getattr(order, "position_id", 0)) == position_id],
