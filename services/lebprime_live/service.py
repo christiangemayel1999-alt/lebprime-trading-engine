@@ -73,6 +73,13 @@ class LiveLebPrimeEngine(LebPrimeEngine):
         return f"{mapping.id_prefix}-{timeframe}-{side}-{day}-LEB{self._sequence + 1:02d}"
 
 
+@dataclass(slots=True)
+class SimpleZone:
+    """Minimal zone handle for broker actions on a zone the engine no longer holds."""
+
+    engine_zone_id: str
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -300,6 +307,7 @@ class LebPrimeLiveService:
         self._refresh_spread_status(now)
         if self.live_requested:
             self._reconcile_broker_execution(now)
+            self._manage_orphaned_broker_entries(now)
         self._persist_runtime_state(True, None, now)
         return self.status_snapshot()
 
@@ -1287,6 +1295,166 @@ class LebPrimeLiveService:
                     entry["updated_at"] = now.isoformat()
                     self.repository.upsert_broker_entry(entry)
 
+    # ------------------------------------------------------------------ orphaned broker orders / positions
+    def _engine_owned_zones(self) -> dict[str, dict[str, ZoneRecord]]:
+        """Zones each healthy, bootstrapped context still manages (no terminal state), keyed by context."""
+        owned: dict[str, dict[str, ZoneRecord]] = {}
+        for key, context in self.contexts.items():
+            if not context.bootstrapped or context.status != "HEALTHY":
+                continue
+            owned[key] = {zone.engine_zone_id: zone for zone in context.engine.zones()}
+        return owned
+
+    @staticmethod
+    def _timeframe_minutes(timeframe: str) -> int:
+        text = str(timeframe or "").upper()
+        return max(1, int(text[1:])) if text.startswith("M") and text[1:].isdigit() else 1
+
+    def _orphan_trail_stop(self, context: LiveContext, side: str, fill: float, original_sl: float, fill_time: pd.Timestamp) -> tuple[float | None, dict[str, Any]]:
+        """The protective stop the Trail exit would hold now, from closed candles since the fill only.
+
+        Mirrors LebPrimeEngine._manage_trail (break-even trigger, trail start in R, ATR / Distance R /
+        Candle swing). Stateless: recomputed every scan from the context's closed candles."""
+        params = context.engine.parameters
+        demand = side == "BUY"
+        direction = 1.0 if demand else -1.0
+        risk = abs(fill - original_sl)
+        info: dict[str, Any] = {"risk": risk}
+        if risk <= 0.0:
+            return None, info
+        bar_start = fill_time - pd.Timedelta(minutes=self._timeframe_minutes(context.timeframe))
+        bars = [bar for bar in context.engine._bars if pd.Timestamp(bar.timestamp) > bar_start]
+        if not bars:
+            return None, info
+        best = max(bar.high for bar in bars) if demand else min(bar.low for bar in bars)
+        mfe_r = ((best - fill) if demand else (fill - best)) / risk
+        info.update({"best_price": best, "mfe_r": round(mfe_r, 4), "bars_since_fill": len(bars)})
+        level: float | None = None
+        be_r = float(params.get("be_trigger_r", 0.0) or 0.0)
+        if be_r > 0.0 and mfe_r >= be_r:
+            level = fill + direction * float(params.get("be_lock_r", 0.0) or 0.0) * risk
+        start = float(params.get("trail_start_r", 0.0) or 0.0)
+        if start > 0.0 and mfe_r >= start:
+            mode = str(params.get("trail_mode", "Distance R"))
+            if mode == "ATR":
+                atr = float(context.engine._atr(14) or 0.0)
+                info["atr"] = atr
+                trail = best - direction * float(params.get("trail_atr_mult", 2.0)) * atr
+            elif mode == "Candle swing":
+                n = max(1, int(params.get("trail_swing_bars", 3)))
+                recent = context.engine._bars[-n:]
+                trail = min(bar.low for bar in recent) if demand else max(bar.high for bar in recent)
+            else:
+                trail = best - direction * float(params.get("trail_distance_r", 1.0)) * risk
+            if level is None or (trail - level) * direction > 0:
+                level = trail
+        return level, info
+
+    def _manage_orphaned_broker_entries(self, now: datetime) -> None:
+        """Protect broker orders/positions whose zone the engine no longer manages.
+
+        After a restart the engine rebuilds zones from history and can lose (or re-create under another id)
+        a zone that still has a live broker order. Without this, a fill of that order is never trailed and
+        is only closed by its original 1R stop. Rules:
+          * pending order of an orphaned zone -> cancelled;
+          * open position of an orphaned zone, or of a zone the engine has not activated / already closed ->
+            the Trail exit is applied from the broker side (stop only tightens; a stop already through the
+            price closes the position at market)."""
+        owned = self._engine_owned_zones()
+        for logical_symbol in self._selected_symbols():
+            entries = self.repository.broker_entries_for_symbol(logical_symbol, ("PLACING", "PENDING", "ORDER_HISTORY", "FILLED"))
+            entries = [entry for entry in entries if entry.get("mt5_order_ticket") and str(entry.get("context_key")) in owned]
+            if not entries:
+                continue
+            connector = self._connector(logical_symbol)
+            try:
+                positions = connector.get_bot_positions() if hasattr(connector, "get_bot_positions") else []
+                open_orders = connector.get_pending_orders() if hasattr(connector, "get_pending_orders") else []
+            except Exception as exc:
+                self._log("lebprime_orphan_check_failed", {"symbol": logical_symbol, "error": str(exc)}, level="ERROR")
+                continue
+            for entry in entries:
+                try:
+                    self._manage_orphan_entry(connector, entry, owned[str(entry["context_key"])], positions, open_orders, now)
+                except Exception as exc:
+                    self._log("lebprime_orphan_check_failed", {"zone_id": entry.get("zone_id"), "error": str(exc)}, level="ERROR")
+
+    def _manage_orphan_entry(self, connector: Any, entry: dict[str, Any], zones: dict[str, ZoneRecord], positions: list[Any], open_orders: list[Any], now: datetime) -> None:
+        context = self.contexts[str(entry["context_key"])]
+        zone_id = str(entry["zone_id"])
+        ticket = str(entry.get("mt5_order_ticket") or "")
+        comment = str(entry.get("comment") or "")
+        zone = zones.get(zone_id)
+        position = next(
+            (
+                item for item in positions
+                if ticket in {str(self._item_value(item, "ticket", "") or ""), str(self._item_value(item, "identifier", "") or "")}
+                or (comment and str(self._item_value(item, "comment", "") or "") == comment)
+            ),
+            None,
+        )
+        if position is None:
+            if zone is not None and zone.terminal_state is None:
+                return  # the engine still owns this pending order
+            pending = next((item for item in open_orders if str(self._item_value(item, "ticket", "") or "") == ticket), None)
+            if pending is None:
+                return
+            reason = "ORPHANED_ZONE" if zone is None else f"ZONE_{zone.terminal_state}"
+            self._log("lebprime_orphan_order_found", {"context": context.key, "zone_id": zone_id, "ticket": ticket, "reason": reason}, level="ERROR")
+            self._cancel_broker_entry(context, SimpleZone(zone_id), entry, reason)
+            return
+        if zone is not None and zone.terminal_state is None and zone.activated_bar_index is not None:
+            return  # the engine is trailing this trade itself
+        reason = "ORPHANED_ZONE" if zone is None else (f"ZONE_{zone.terminal_state}" if zone.terminal_state else "ENGINE_NOT_ACTIVATED")
+        position_ticket = str(self._item_value(position, "ticket", "") or "")
+        side = "BUY" if int(self._item_value(position, "type", 0) or 0) == 0 else "SELL"
+        direction = 1.0 if side == "BUY" else -1.0
+        fill = float(self._item_value(position, "price_open", 0.0) or entry.get("normalized_price") or entry.get("entry_price") or 0.0)
+        original_sl = float(entry.get("sl") or 0.0)
+        current_sl = float(self._item_value(position, "sl", 0.0) or 0.0)
+        raw_time = self._item_value(position, "time_msc") or self._item_value(position, "time")
+        offset = int(getattr(connector, "server_time_offset_seconds", 0) or 0)
+        if raw_time:
+            seconds = float(raw_time) / (1000.0 if float(raw_time) > 10_000_000_000 else 1.0)
+            fill_time = pd.Timestamp(seconds - offset, unit="s", tz="UTC")
+        else:
+            fill_time = pd.Timestamp(entry.get("broker_filled_at") or now)
+        if not original_sl or not fill:
+            return
+        if reason == "ENGINE_NOT_ACTIVATED":
+            # The engine activates on the close of the fill candle; give it two candles before stepping in.
+            grace = pd.Timedelta(minutes=2 * self._timeframe_minutes(context.timeframe))
+            if pd.Timestamp(now) - fill_time < grace:
+                return
+        level, info = self._orphan_trail_stop(context, side, fill, original_sl, fill_time)
+        state = {"context": context.key, "zone_id": zone_id, "ticket": position_ticket, "reason": reason, "side": side,
+                 "fill": fill, "original_sl": original_sl, "broker_sl": current_sl, "fill_time": fill_time.isoformat(), **info}
+        if entry.get("failure_reason") != f"ORPHAN_MANAGED:{reason}":
+            entry.update({"failure_reason": f"ORPHAN_MANAGED:{reason}", "updated_at": now.isoformat()})
+            self.repository.upsert_broker_entry(entry)
+            self._log("lebprime_orphan_position_adopted", state, level="ERROR")
+        if level is None:
+            return
+        spec = connector.get_symbol_spec() if hasattr(connector, "get_symbol_spec") else {}
+        tick_size = float(spec.get("trade_tick_size") or spec.get("point") or 0.0) if spec else 0.0
+        digits = int(spec.get("digits", 5)) if spec else 5
+        if tick_size > 0:
+            level = round(round(level / tick_size) * tick_size, digits)
+        if current_sl and (level - current_sl) * direction <= 1e-12:
+            return  # the broker stop is already at least this tight
+        tick = connector.get_tick() if hasattr(connector, "get_tick") else None
+        exit_price = float(getattr(tick, "bid" if side == "BUY" else "ask", 0.0) or 0.0) if tick is not None else 0.0
+        if exit_price and (exit_price - level) * direction <= 0:
+            ok, result = connector.close_position(position_ticket, comment="LP340-ORPHAN-TRAIL")
+            self._log("lebprime_orphan_position_closed", {**state, "stop": level, "price": exit_price, "ok": bool(ok), "result": str(result)}, level="ERROR" if not ok else "INFO")
+            self._record_event(context, zone_id, "TRAIL_EXIT", now.isoformat(), price=exit_price, broker_order_id=ticket,
+                               metadata={"orphan": True, "reason": reason, "stop": level, "ok": bool(ok)})
+            return
+        ok, result = connector.modify_position_sltp(position_ticket, sl=level, tp=None, comment="LP340-ORPHAN-TRAIL")
+        self._log("lebprime_orphan_stop_moved", {**state, "stop": level, "ok": bool(ok), "result": str(result)}, level="INFO" if ok else "ERROR")
+        self._record_event(context, zone_id, "STOP_MOVED", now.isoformat(), price=level, broker_order_id=ticket,
+                           metadata={"orphan": True, "reason": reason, "ok": bool(ok), **{k: v for k, v in info.items() if k != "risk"}})
+
     @staticmethod
     def _broker_time(item: Any, fallback: datetime) -> str:
         raw = LebPrimeLiveService._item_value(item, "time_msc") or LebPrimeLiveService._item_value(item, "time")
@@ -1382,7 +1550,12 @@ class LebPrimeLiveService:
             digits = int(spec.get("digits", 5)) if spec else 5
             if tick > 0:
                 stop = round(round(stop / tick) * tick, digits)
+            direction = 1.0 if payload.get("side") == "BUY" else -1.0
             for position in positions:
+                current_sl = float(getattr(position, "sl", 0.0) or 0.0)
+                if current_sl and (stop - current_sl) * direction <= 1e-12:
+                    actions.append({"action": "move_stop_skipped", "ticket": str(getattr(position, "ticket", "")), "sl": stop, "broker_sl": current_sl, "reason": "BROKER_STOP_ALREADY_TIGHTER"})
+                    continue
                 try:
                     ok, result = connector.modify_position_sltp(getattr(position, "ticket"), sl=stop, tp=None, comment="LP340-TRAIL")
                     actions.append({"action": "move_stop", "ticket": str(getattr(position, "ticket", "")), "sl": stop, "ok": bool(ok), "result": str(result)})
