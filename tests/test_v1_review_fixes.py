@@ -147,3 +147,13 @@ def test_pending_orders_expire_and_are_cancelled_in_the_rollover(tmp_path):
     placed = pd.Timestamp(rows[0]["broker_created_at"])
     service._apply_order_window_guards((placed + pd.Timedelta(minutes=241)).to_pydatetime())
     assert {row["broker_status"] for row in service.repository.broker_entries_for_zone(zone.engine_zone_id)} == {"CANCELLED"}
+
+
+def test_timeframes_by_symbol_narrows_contexts(tmp_path):
+    service = _service(tmp_path)
+    service.config["lebprime_v3_4_0"]["timeframes_by_symbol"] = {"NAS100": ["M3"], "US30": ["M5", "M15"]}
+    service.contexts = {}
+    service._build_contexts()
+    keys = set(service.contexts)
+    assert {"NAS100-M3", "US30-M5", "US30-M15", "XAUUSD-M1", "XAUUSD-M45"} <= keys
+    assert "NAS100-M1" not in keys and "US30-M1" not in keys

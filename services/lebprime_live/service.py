@@ -163,13 +163,23 @@ class LebPrimeLiveService:
         configured = self._strategy_config().get("timeframes", list(TIMEFRAMES))
         return [normalize_lebprime_timeframe(item) for item in configured]
 
+    def _timeframes_for(self, logical_symbol: str) -> list[str]:
+        """``lebprime_v3_4_0.timeframes_by_symbol`` ({"NAS100": ["M3"], ...}) narrows the global list per symbol."""
+        configured = self._strategy_config().get("timeframes_by_symbol", {})
+        if isinstance(configured, dict):
+            mapping = resolve_symbol(logical_symbol)
+            for key in (logical_symbol, mapping.mt5_symbol):
+                if isinstance(configured.get(key), list) and configured.get(key):
+                    return [normalize_lebprime_timeframe(item) for item in configured[key]]
+        return self._selected_timeframes()
+
     def _build_contexts(self) -> None:
         existing = self.contexts
         contexts: dict[str, LiveContext] = {}
         parameters = self._parameters()
         for logical_symbol in self._selected_symbols():
             mapping = resolve_symbol(logical_symbol)
-            for timeframe in self._selected_timeframes():
+            for timeframe in self._timeframes_for(logical_symbol):
                 key = f"{logical_symbol}-{timeframe}"
                 contexts[key] = existing.get(key) or LiveContext(
                     logical_symbol=logical_symbol,

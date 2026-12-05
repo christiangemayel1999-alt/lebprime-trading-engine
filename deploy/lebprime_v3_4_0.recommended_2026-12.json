@@ -1,0 +1,13 @@
+{
+  "_note": "Candidate from the 5 Dec 2026 sandbox backtest (live V1 engine zones 2020-2026, real spread + commission, no look-ahead): +372R, 2,242 trades, 6/7 years positive, max drawdown 72R. Demo forward test first. Needs PR #19. Merge into storage/config.json lebprime_v3_4_0 only with Christian's OK.",
+  "symbols": ["XAUUSD", "US30", "NAS100"],
+  "timeframes": ["M3", "M5", "M15", "M30", "M45"],
+  "timeframes_by_symbol": {"NAS100": ["M3"], "US30": ["M5", "M15", "M30", "M45"], "XAUUSD": ["M5", "M15", "M30", "M45"]},
+  "sides_by_symbol": {"XAUUSD": "BUY", "US30": "BUY", "NAS100": "BUY"},
+  "min_sl_by_symbol": {"XAUUSD": 3.0},
+  "trade_hours_utc": {"start": 7, "end": 21},
+  "max_pending_minutes": 240,
+  "rollover_guard": {"enabled": true},
+  "risk_limits": {"daily_loss_pct": 6, "weekly_loss_pct": 12, "max_consecutive_losses": 8, "loss_streak_pause_minutes": 120},
+  "parameters": {"exit_mode": "Trail", "trail_mode": "ATR", "trail_start_r": 5, "trail_atr_mult": 1, "be_trigger_r": 0, "entry2_mode": "Off", "stop_rule": "Price touch"}
+}
