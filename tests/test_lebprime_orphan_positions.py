@@ -135,5 +135,5 @@ def test_engine_stop_move_never_loosens_the_broker_stop(tmp_path):
     service.repository.set_zone_execution_status(zone.engine_zone_id, "ACTIVE", NOW.isoformat())
     service._track_lifecycle(context, zone, ZoneEvent(zone.engine_zone_id, 9, NOW.isoformat(), "STOP_MOVED", price=102.0), execute=True)
     assert connector.modified == []
-    service._track_lifecycle(context, zone, ZoneEvent(zone.engine_zone_id, 10, NOW.isoformat(), "STOP_MOVED", price=103.5), execute=True)
-    assert connector.modified == [("1001", 103.5, "LP340-TRAIL")]
+    service._track_lifecycle(context, zone, ZoneEvent(zone.engine_zone_id, 10, NOW.isoformat(), "STOP_MOVED", price=103.3), execute=True)
+    assert connector.modified == [("1001", 103.3, "LP340-TRAIL")]
