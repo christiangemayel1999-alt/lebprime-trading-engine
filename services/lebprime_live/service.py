@@ -6,7 +6,8 @@ import copy
 import hashlib
 import os
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any, Callable
 
@@ -135,6 +136,7 @@ class LebPrimeLiveService:
         self.contexts: dict[str, LiveContext] = {}
         self.started = False
         self.startup_block_reason: str | None = None
+        self.risk_guard: dict[str, Any] = {"blocked": False, "reasons": []}
         self._build_contexts()
 
     def _strategy_config(self) -> dict[str, Any]:
@@ -144,7 +146,8 @@ class LebPrimeLiveService:
     def _parameters(self) -> dict[str, Any]:
         configured = self._strategy_config().get("parameters", {})
         parameters = dict(configured) if isinstance(configured, dict) else {}
-        parameters.update({"gold_buffer": 1.0, "us30_buffer": 30.0, "nas_buffer": 15.0})
+        for name, value in {"gold_buffer": 1.0, "us30_buffer": 30.0, "nas_buffer": 15.0}.items():
+            parameters.setdefault(name, value)  # defaults only: a configured buffer wins
         # Trade the zones TradingView shows for LebPrime Signals v3.4.0: zones live and die by the Pine
         # lifecycle (not by the bot's trades) and only the last 500 candles create zones, like a freshly
         # loaded chart ("Recent history bars" = 500). An explicit value in the config still wins.
@@ -308,6 +311,8 @@ class LebPrimeLiveService:
         if self.live_requested:
             self._reconcile_broker_execution(now)
             self._manage_orphaned_broker_entries(now)
+            self._refresh_risk_guard(now)
+            self._apply_order_window_guards(now)
         self._persist_runtime_state(True, None, now)
         return self.status_snapshot()
 
@@ -326,6 +331,8 @@ class LebPrimeLiveService:
         time_column = "time" if "time" in source.columns else "timestamp"
         source["time"] = pd.to_datetime(source[time_column], utc=True)
         source = source.sort_values("time").drop_duplicates("time", keep="last")
+        if not self._frame_is_aligned(context, source):
+            return
         if context.last_closed_candle:
             source = source[source["time"] > pd.Timestamp(context.last_closed_candle)]
         initial_bootstrap = not context.bootstrapped
@@ -348,6 +355,35 @@ class LebPrimeLiveService:
             context.candidate_cursor = len(context.engine._candidate_diagnostics)
             context.event_cursor = len(context.engine.events())
         context.bootstrapped = True
+
+    def _frame_is_aligned(self, context: LiveContext, source: pd.DataFrame) -> bool:
+        """Refuse a candle frame whose timestamps do not line up with what the engine already processed.
+
+        A wrong broker-time offset relabels every candle by whole hours; the last hour then looks newer than the
+        last processed candle and would be fed to the engine a second time (fake candles, zones and fills).
+        Symptoms checked: a candle that has not closed yet by the clock, an engine clock ahead of real time, and a
+        candle at the last processed time whose prices differ from the one the engine holds."""
+        if source.empty:
+            return True
+        now = pd.Timestamp(_utc_now())
+        duration = pd.Timedelta(minutes=self._timeframe_minutes(context.timeframe))
+        newest = source["time"].iloc[-1]
+        if newest + duration > now + pd.Timedelta(seconds=5):
+            self._log("lebprime_frame_rejected", {"context": context.key, "reason": "UNCLOSED_OR_FUTURE_CANDLE", "last_candle": newest.isoformat()}, level="ERROR")
+            return False
+        if context.bootstrapped and context.last_closed_candle:
+            last = pd.Timestamp(context.last_closed_candle)
+            if last > now:
+                self._log("lebprime_frame_rejected", {"context": context.key, "reason": "ENGINE_CLOCK_AHEAD", "last_closed_candle": last.isoformat()}, level="ERROR")
+                return False
+            same = source[source["time"] == last]
+            bars = context.engine._bars
+            if not same.empty and bars and pd.Timestamp(bars[-1].timestamp) == last:
+                row, held = same.iloc[-1], bars[-1]
+                if any(abs(float(row[key]) - float(getattr(held, key))) > 1e-9 for key in ("open", "high", "low", "close") if key in row):
+                    self._log("lebprime_frame_rejected", {"context": context.key, "reason": "MISALIGNED_TIMESTAMPS", "last_closed_candle": last.isoformat()}, level="ERROR")
+                    return False
+        return True
 
     def process_closed_candle(self, context_key: str, candle: Candle, *, execute: bool = True) -> None:
         """Process one known-closed candle; useful for runtime adapters and tests."""
@@ -831,6 +867,10 @@ class LebPrimeLiveService:
             candidates.append((entry_number, label, entry))
         if not candidates:
             return
+        guard = self._new_order_block_reason(context, zone, _utc_now())
+        if guard:
+            self._execution_rejected(context, zone, payload, "RISK_BLOCKED" if guard.startswith("RISK_") else "BLOCKED_PRECHECK", guard, [], connector)
+            return
         ok, reason, account = self._preflight(context, connector)
         if not ok:
             event_type = "RISK_BLOCKED" if reason == "SYMBOL_EXPOSURE_LIMIT" else "BLOCKED_PRECHECK"
@@ -862,6 +902,10 @@ class LebPrimeLiveService:
         for entry_number, label, entry in candidates:
             sizing_entry = float(zone.entry1) if equal_lots and zone.entry1 is not None else entry
             risk_price = abs(sizing_entry - float(zone.sl_price))
+            min_sl = self._min_sl_price(context, symbol_spec)
+            if min_sl > 0 and abs(entry - float(broker_stop)) + 1e-12 < min_sl:
+                self._execution_rejected(context, zone, payload, "BLOCKED_PRECHECK", f"SL_BELOW_MIN:{abs(entry - float(broker_stop)):.5f}<{min_sl:.5f}", sent, connector)
+                return
             trade_plan = {
                 "entry_price": entry,
                 "stop_loss": float(zone.sl_price),
@@ -969,7 +1013,10 @@ class LebPrimeLiveService:
                     "sl": normalized_sl, "tp": normalized_tp, "volume": volume,
                 },
             )
-            precheck = connector.precheck_order(request)
+            try:
+                precheck = connector.precheck_order(request)
+            except Exception as exc:  # e.g. connector validation: never leave the row stuck in PLACING
+                precheck = {"ok": False, "reason_code": f"PRECHECK_ERROR:{exc}", "payload": {}}
             self._log(
                 "lebprime_pending_order_check",
                 {
@@ -987,7 +1034,10 @@ class LebPrimeLiveService:
                 self.repository.upsert_broker_entry(reserved)
                 self._execution_rejected(context, zone, payload, "REJECTED_BY_BROKER", str(precheck.get("reason_code") or "ORDER_CHECK_FAILED"), sent, connector)
                 return
-            result = connector.send_order(request, dry_run=False)
+            try:
+                result = connector.send_order(request, dry_run=False)
+            except Exception as exc:
+                result = {"ok": False, "reason_code": f"ORDER_SEND_ERROR:{exc}"}
             raw_result = (result.get("details") or {}).get("result") or result.get("result") or {}
             if hasattr(raw_result, "_asdict"):
                 raw_result = raw_result._asdict()
@@ -1241,7 +1291,7 @@ class LebPrimeLiveService:
                             "mt5_order_ticket": ticket or str(self._item_value(deal, "order", "") or ""),
                             "mt5_deal_ticket": str(self._item_value(deal, "ticket", "") or ""),
                             "mt5_position_ticket": position_ticket or str(self._item_value(position, "ticket", "") or ""),
-                            "broker_filled_at": entry.get("broker_filled_at") or self._broker_time(deal, now),
+                            "broker_filled_at": entry.get("broker_filled_at") or self._broker_time(deal, now, self._offset(connector)),
                             "volume": self._item_value(deal, "volume", entry.get("volume")),
                             "updated_at": now.isoformat(),
                             "failure_reason": None,
@@ -1279,9 +1329,16 @@ class LebPrimeLiveService:
                         None,
                     )
                     if position is None and exit_deal is not None:
-                        entry.update({"broker_status": "CLOSED", "broker_closed_at": self._broker_time(exit_deal, now), "updated_at": now.isoformat()})
+                        entry.update({"broker_status": "CLOSED", "broker_closed_at": self._broker_time(exit_deal, now, self._offset(connector)), "updated_at": now.isoformat()})
                         self.repository.upsert_broker_entry(entry)
                         self._log("lebprime_broker_position_closed", {"zone_id": entry["zone_id"], "entry_number": entry["entry_number"], "position_ticket": position_ticket, "deal_ticket": str(self._item_value(exit_deal, "ticket", "") or "")})
+                    continue
+                if history_order is None and entry.get("broker_status") == "PLACING" and not ticket:
+                    updated = pd.to_datetime(entry.get("updated_at"), utc=True, errors="coerce")
+                    if not pd.isna(updated) and pd.Timestamp(now) - updated > pd.Timedelta(minutes=10):
+                        entry.update({"broker_status": "NOT_PLACED", "failure_reason": "PLACING_TIMEOUT_NO_BROKER_ORDER", "execution_eligible": 0, "updated_at": now.isoformat()})
+                        self.repository.upsert_broker_entry(entry)
+                        self._log("lebprime_placing_timeout", {"zone_id": entry["zone_id"], "entry_number": entry["entry_number"]}, level="WARNING")
                     continue
                 if history_order is not None and entry.get("broker_status") in {"PLACING", "PENDING", "ORDER_HISTORY"}:
                     state = self._item_value(history_order, "state")
@@ -1294,6 +1351,150 @@ class LebPrimeLiveService:
                     entry["broker_closed_at"] = now.isoformat() if entry["broker_status"] == "CANCELLED" else entry.get("broker_closed_at")
                     entry["updated_at"] = now.isoformat()
                     self.repository.upsert_broker_entry(entry)
+
+    # ------------------------------------------------------------------ order guards (risk, rollover, hours)
+    def _min_sl_price(self, context: LiveContext, symbol_spec: dict[str, Any]) -> float:
+        """Smallest broker stop distance (price) the strategy accepts for this symbol.
+
+        ``lebprime_v3_4_0.min_sl_by_symbol`` ({"XAUUSD": 3.0, ...}, price units) wins; otherwise the legacy
+        ``exit.sl_min_pips`` x pip (30 pips) that the connector used to enforce with an exception."""
+        configured = self._strategy_config().get("min_sl_by_symbol", {})
+        if isinstance(configured, dict):
+            for key in (context.logical_symbol, context.mt5_symbol):
+                if configured.get(key) not in (None, ""):
+                    return float(configured[key])
+        pip = float(symbol_spec.get("pip_size") or 0.0)
+        return float(self.config.get("exit", {}).get("sl_min_pips", 0.0) or 0.0) * pip
+
+    @staticmethod
+    def _ny(now: datetime) -> datetime:
+        return now.astimezone(ZoneInfo("America/New_York"))
+
+    def _rollover_reason(self, now: datetime) -> str | None:
+        """Daily rollover (16:45-18:15 New York) and weekend (Fri 16:30 to Sun 18:15 New York) windows.
+
+        Spreads widen and prices gap there; resting limits fill on bad prices (11/11 exits 21:45-23:30 UTC lost in
+        the 30 Nov - 4 Dec week). New York time follows US daylight saving like the broker's server."""
+        cfg = self._strategy_config().get("rollover_guard", {})
+        cfg = cfg if isinstance(cfg, dict) else {}
+        if not bool(cfg.get("enabled", True)):
+            return None
+        ny = self._ny(now)
+        minute = ny.hour * 60 + ny.minute
+        start = int(cfg.get("daily_start_ny_minute", 16 * 60 + 45))
+        end = int(cfg.get("daily_end_ny_minute", 18 * 60 + 15))
+        friday = int(cfg.get("friday_start_ny_minute", 16 * 60 + 30))
+        weekday = ny.weekday()  # Mon 0 .. Sun 6
+        if weekday == 5 or (weekday == 4 and minute >= friday) or (weekday == 6 and minute < end):
+            return "WEEKEND_GUARD"
+        if start <= minute < end:
+            return "ROLLOVER_GUARD"
+        return None
+
+    def _trade_hours_reason(self, now: datetime) -> str | None:
+        """Optional ``lebprime_v3_4_0.trade_hours_utc`` = {"start": 7, "end": 21}: no orders outside it."""
+        cfg = self._strategy_config().get("trade_hours_utc")
+        if not isinstance(cfg, dict):
+            return None
+        hour = now.astimezone(timezone.utc).hour
+        start, end = int(cfg.get("start", 0)), int(cfg.get("end", 24))
+        inside = start <= hour < end if start <= end else (hour >= start or hour < end)
+        return None if inside else "OUTSIDE_TRADE_HOURS"
+
+    def _new_order_block_reason(self, context: LiveContext, zone: ZoneRecord, now: datetime) -> str | None:
+        side = "BUY" if zone.side == "DEMAND" else "SELL"
+        sides = self._strategy_config().get("sides_by_symbol", {})
+        if isinstance(sides, dict):
+            allowed = sides.get(context.logical_symbol) or sides.get(context.mt5_symbol)
+            if allowed and str(allowed).upper() not in {"BOTH", side}:
+                return f"SIDE_DISABLED:{side}"
+        if self.risk_guard.get("blocked"):
+            return "RISK_" + ",".join(self.risk_guard.get("reasons") or ["LIMIT"])
+        return self._rollover_reason(now) or self._trade_hours_reason(now)
+
+    def _refresh_risk_guard(self, now: datetime) -> None:
+        """Daily / weekly loss limits and a loss-streak pause, computed from the broker's own deal history.
+
+        The legacy risk state was never fed by this strategy (daily_pnl 0, consecutive_losses 0 all week), so no
+        limit could ever fire. Broker deals are the source of truth and survive restarts.
+        Config ``lebprime_v3_4_0.risk_limits``: daily_loss_pct (6), weekly_loss_pct (12), max_consecutive_losses
+        (6), loss_streak_pause_minutes (120). Blocks NEW orders only; open trades keep their stops."""
+        cfg = self._strategy_config().get("risk_limits", {})
+        cfg = cfg if isinstance(cfg, dict) else {}
+        symbols = self._selected_symbols()
+        if not symbols:
+            return
+        try:
+            connector = self._connector(symbols[0])
+            deals = connector.get_bot_deal_history() if hasattr(connector, "get_bot_deal_history") else []
+            account = connector.get_account_info() if hasattr(connector, "get_account_info") else None
+        except Exception as exc:
+            self._log("lebprime_risk_guard_failed", {"error": str(exc)}, level="ERROR")
+            return
+        offset = self._offset(connector)
+        closed: dict[str, dict[str, Any]] = {}
+        for deal in deals or []:
+            position = str(self._item_value(deal, "position_id", "") or "")
+            if not position:
+                continue
+            row = closed.setdefault(position, {"pnl": 0.0, "closed_at": None})
+            row["pnl"] += sum(float(self._item_value(deal, key, 0.0) or 0.0) for key in ("profit", "commission", "swap", "fee"))
+            if int(self._item_value(deal, "entry", 0) or 0) in {1, 3}:
+                at = pd.Timestamp(self._broker_time(deal, now, offset))
+                row["closed_at"] = at if row["closed_at"] is None else max(row["closed_at"], at)
+        trades = sorted((row for row in closed.values() if row["closed_at"] is not None), key=lambda row: row["closed_at"])
+        today = pd.Timestamp(now).tz_convert("UTC").normalize()
+        week = today - pd.Timedelta(days=today.weekday())
+        day_pnl = sum(row["pnl"] for row in trades if row["closed_at"] >= today)
+        week_pnl = sum(row["pnl"] for row in trades if row["closed_at"] >= week)
+        streak = 0
+        for row in reversed(trades):
+            if row["pnl"] < 0:
+                streak += 1
+            else:
+                break
+        balance = float(getattr(account, "balance", 0.0) or 0.0)
+        reasons: list[str] = []
+        day_start, week_start = balance - day_pnl, balance - week_pnl
+        if day_start > 0 and -day_pnl / day_start * 100.0 >= float(cfg.get("daily_loss_pct", 6.0)):
+            reasons.append("DAILY_LOSS_LIMIT")
+        if week_start > 0 and -week_pnl / week_start * 100.0 >= float(cfg.get("weekly_loss_pct", 12.0)):
+            reasons.append("WEEKLY_LOSS_LIMIT")
+        max_streak = int(cfg.get("max_consecutive_losses", 6))
+        if max_streak > 0 and streak >= max_streak and trades:
+            pause = pd.Timedelta(minutes=int(cfg.get("loss_streak_pause_minutes", 120)))
+            if pd.Timestamp(now) - trades[-1]["closed_at"] < pause:
+                reasons.append("LOSS_STREAK_PAUSE")
+        previous = bool(self.risk_guard.get("blocked"))
+        self.risk_guard = {
+            "blocked": bool(reasons), "reasons": reasons, "day_pnl": round(day_pnl, 2), "week_pnl": round(week_pnl, 2),
+            "consecutive_losses": streak, "balance": balance, "updated_at": now.isoformat(),
+        }
+        self.risk_state["lebprime_risk"] = dict(self.risk_guard)
+        if bool(reasons) != previous:
+            self._log("lebprime_risk_guard_changed", dict(self.risk_guard), level="ERROR" if reasons else "WARNING")
+
+    def _apply_order_window_guards(self, now: datetime) -> None:
+        """Cancel resting LIMITs during the rollover / weekend window, outside trade hours, or past
+        ``lebprime_v3_4_0.max_pending_minutes`` (age since the order was placed). Positions are not touched."""
+        window = self._rollover_reason(now) or self._trade_hours_reason(now)
+        max_age = int(self._strategy_config().get("max_pending_minutes", 0) or 0)
+        if not window and max_age <= 0:
+            return
+        for logical_symbol in self._selected_symbols():
+            context = next((item for item in self.contexts.values() if item.logical_symbol == logical_symbol), None)
+            for entry in self.repository.broker_entries_for_symbol(logical_symbol, ("PENDING",)):
+                if not entry.get("mt5_order_ticket"):
+                    continue
+                reason = window
+                if not reason and max_age > 0:
+                    placed = pd.to_datetime(entry.get("broker_created_at"), utc=True, errors="coerce")
+                    if not pd.isna(placed) and pd.Timestamp(now) - placed >= pd.Timedelta(minutes=max_age):
+                        reason = "PENDING_EXPIRED"
+                if reason:
+                    owner = self.contexts.get(str(entry.get("context_key"))) or context
+                    if owner is not None:
+                        self._cancel_broker_entry(owner, SimpleZone(str(entry["zone_id"])), entry, reason)
 
     # ------------------------------------------------------------------ orphaned broker orders / positions
     def _engine_owned_zones(self) -> dict[str, dict[str, ZoneRecord]]:
@@ -1490,13 +1691,18 @@ class LebPrimeLiveService:
                            metadata={"orphan": True, "reason": reason, "ok": bool(ok), **{k: v for k, v in info.items() if k != "risk"}})
 
     @staticmethod
-    def _broker_time(item: Any, fallback: datetime) -> str:
+    def _offset(connector: Any) -> int:
+        return int(getattr(connector, "server_time_offset_seconds", 0) or 0)
+
+    @staticmethod
+    def _broker_time(item: Any, fallback: datetime, offset_seconds: int = 0) -> str:
+        """MT5 deal/order times are broker server time written as epoch; return real UTC."""
         raw = LebPrimeLiveService._item_value(item, "time_msc") or LebPrimeLiveService._item_value(item, "time")
         if raw is None:
             return fallback.isoformat()
         try:
             unit = "ms" if float(raw) > 10_000_000_000 else "s"
-            return pd.to_datetime(raw, unit=unit, utc=True).isoformat()
+            return (pd.to_datetime(raw, unit=unit, utc=True) - pd.Timedelta(seconds=int(offset_seconds))).isoformat()
         except Exception:
             return fallback.isoformat()
 
