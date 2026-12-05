@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from zoneinfo import ZoneInfo
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
@@ -124,6 +125,7 @@ class MT5Connector:
         self.terminal_info: Any = None
         self.symbol_spec: dict[str, Any] | None = None
         self.server_time_offset_seconds = 0
+        self.server_time_offset_seconds = self._rule_server_offset_seconds() or 0
         self.execution_verbosity = str(config.get("logging", {}).get("execution_verbosity", "detailed")).lower()
         self.reconnect_cooldown_seconds = max(0.0, float(self.mt5_config.get("reconnect_cooldown_seconds", 8)))
         self.last_reconnect_at: datetime | None = None
@@ -147,8 +149,34 @@ class MT5Connector:
             return value
         return str(value)
 
+    def _rule_server_offset_seconds(self, now: datetime | None = None) -> int | None:
+        """Broker server offset from a fixed rule instead of a guess.
+
+        ``mt5.server_time_rule``: "ny_plus_7" (default; most MT5 brokers incl. OneRoyal run New York time + 7h,
+        i.e. UTC+2 in winter and UTC+3 in US summer time), an integer number of hours, or "auto" for the old
+        guess from the newest bar. The guess drifted whenever the market was closed (the newest bar is old), which
+        relabelled every candle and made the engine re-read the last hour as new candles every night and weekend.
+        """
+        rule = str(self.mt5_config.get("server_time_rule", "ny_plus_7") or "ny_plus_7").strip().lower()
+        if rule == "auto":
+            return None
+        if rule == "ny_plus_7":
+            moment = now or utc_now()
+            ny = moment.astimezone(ZoneInfo("America/New_York"))
+            return int(ny.utcoffset().total_seconds()) + 7 * 3600
+        try:
+            return int(round(float(rule) * 3600))
+        except ValueError:
+            return None
+
     def _update_server_time_offset(self, broker_epoch_seconds: int | float | None) -> int:
-        """Infer and cache the broker-server timestamp offset versus UTC."""
+        """Set the broker-server timestamp offset versus UTC (fixed rule; legacy guess only with rule "auto")."""
+        ruled = self._rule_server_offset_seconds()
+        if ruled is not None:
+            if ruled != self.server_time_offset_seconds:
+                self.server_time_offset_seconds = ruled
+                self.logger.info(f"MT5 server time offset (rule): {ruled / 3600.0:+.1f}h vs UTC")
+            return self.server_time_offset_seconds
         if broker_epoch_seconds in (None, 0):
             return self.server_time_offset_seconds
 
@@ -184,6 +212,15 @@ class MT5Connector:
             return func(*args, **kwargs)
         except Exception as exc:
             raise RuntimeError(f"MT5 call failed for {label}: {exc}") from exc
+
+    def _rates_unavailable(self, timeframe_label: str, bars: int, min_rows: int, reason: str) -> pd.DataFrame:
+        """No MT5 bars: fail the fetch (the caller skips this scan) unless ``mt5.allow_synthetic_rates`` is on.
+
+        Flat candles built from one tick must never reach a strategy engine: they create fake swings/zones
+        and, on a first scan after a restart, would become the engine's whole history."""
+        if bool(self.mt5_config.get("allow_synthetic_rates", False)):
+            return self._synthetic_rates_from_tick(timeframe_label, bars, min_rows)
+        raise RuntimeError(f"MT5 bars unavailable for {self.symbol} {timeframe_label}: {reason}")
 
     def _synthetic_rates_from_tick(self, timeframe_label: str, bars: int, min_rows: int) -> pd.DataFrame:
         """Build a safe placeholder candle series from the latest tick when MT5 bars are unavailable."""
@@ -296,6 +333,10 @@ class MT5Connector:
         # Such an order still must carry a real SL.
         if tp <= 0.0 and not (managed_body_stop and sl > 0.0):
             raise ValueError("Order blocked: TP is missing or zero")
+        if managed_body_stop:
+            # LebPrime orders: the service applies the strategy's own minimum stop before it sends the order;
+            # here only the broker's stops level applies.
+            min_sl_price = broker_stops_points * point
         dist = abs(price - sl)
         if sl > 0.0 and dist < min_sl_price:
             raise ValueError(f"Order blocked: SL too close ({dist:.5f} < {min_sl_price:.5f})")
@@ -907,13 +948,13 @@ class MT5Connector:
             self.logger.warning(
                 f"MT5 historical bars unavailable for {self.symbol} {timeframe_label}: {exc}"
             )
-            return self._synthetic_rates_from_tick(timeframe_label, bars, min_rows)
+            return self._rates_unavailable(timeframe_label, bars, min_rows, str(exc))
         if rates is None:
             error_code, error_message = mt5.last_error()
             self.logger.warning(
                 f"MT5 historical bars unavailable for {self.symbol} {timeframe_label}: {error_code} {error_message}"
             )
-            return self._synthetic_rates_from_tick(timeframe_label, bars, min_rows)
+            return self._rates_unavailable(timeframe_label, bars, min_rows, f"{error_code} {error_message}")
 
         df = pd.DataFrame(rates)
         if not df.empty:
