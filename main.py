@@ -29,6 +29,7 @@ from services.control_state import ControlStateService
 from services.heartbeat import HeartbeatService
 from services.instance_lock import InstanceLock, pid_is_alive
 from services.lebprime_live import LebPrimeLiveService
+from services.lebprime_live.service import STOP_MANAGER_INTERVAL_SECONDS
 from services.manual_trade_service import ManualTradeService
 from services.operator_service import OperatorService
 from services.trade_journal import TradeJournalService
@@ -1065,13 +1066,29 @@ class TradingBot:
                 elapsed = time.time() - cycle_started
                 sleep_for = max(0.0, next_cycle_sleep_seconds(loop_sleep, offset_seconds=2) - min(elapsed, loop_sleep))
                 if self.running and sleep_for > 0:
-                    time.sleep(sleep_for)
+                    self._sleep_with_stop_management(sleep_for)
         except Exception as exc:
             self.running = False
             self.state["shutdown_reason"] = "fatal_error"
             self._log_exception("fatal_error", "Fatal bot error", exc, notify=True)
         finally:
             self.shutdown()
+
+    def _sleep_with_stop_management(self, seconds: float) -> None:
+        """Wait for the next cycle while the LebPrime stop manager keeps checking pending stops (~every 1.5 s)."""
+        deadline = time.monotonic() + max(0.0, seconds)
+        lebprime_live = getattr(self, "lebprime_v3_4_0", None)
+        interval = STOP_MANAGER_INTERVAL_SECONDS
+        while self.running:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            if lebprime_live is not None and hasattr(lebprime_live, "manage_stops"):
+                try:
+                    lebprime_live.manage_stops()
+                except Exception as exc:
+                    self._log_exception("lebprime_stop_manager_failed", "LebPrime stop manager failed", exc, notify=False)
+            time.sleep(min(remaining, interval))
 
     def _setup_registry(self) -> dict[str, Any]:
         """Return the setup registry state."""

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import math
 import os
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -57,6 +59,15 @@ AUDIT_EVENTS = {
 # TradingView chart parity for LebPrime Signals v3.4.0 (see _parameters).
 V340_CHART_DEFAULTS = {"tv_zone_parity": True, "zone_window_bars": 500}
 WINDOW_WARMUP_BARS = 300
+
+# Fast polling: after a context's first (full) fetch only the newest candles are requested. The request covers
+# every candle that can have closed since the last processed one plus this many already-processed candles, so
+# the frame always overlaps what the engine has; without that overlap the full history is fetched again.
+INCREMENTAL_OVERLAP_BARS = 3
+# Stop manager: trail stops the broker could not take as asked (too close to price, a failed send) are retried
+# against the live bid/ask this often, between scans and between contexts of a scan.
+STOP_MANAGER_INTERVAL_SECONDS = 1.5
+STOP_MANAGER_MAX_BACKOFF_SECONDS = 30.0
 
 
 # Engine events that end a trade (the bot closes whatever is still open at the broker).
@@ -137,6 +148,11 @@ class LebPrimeLiveService:
         self.started = False
         self.startup_block_reason: str | None = None
         self.risk_guard: dict[str, Any] = {"blocked": False, "reasons": []}
+        # Position ticket -> the engine stop the broker does not hold yet (see manage_stops).
+        self._pending_stops: dict[str, dict[str, Any]] = {}
+        self._last_stop_check = 0.0
+        self.last_scan_seconds: float | None = None
+        self.last_scan_bars = 0
         self._build_contexts()
 
     def _strategy_config(self) -> dict[str, Any]:
@@ -272,17 +288,56 @@ class LebPrimeLiveService:
             }
         )
 
-    def _fetch_frame(self, context: LiveContext, now_utc: datetime) -> pd.DataFrame:
-        connector = self._connector(context.logical_symbol)
+    def _full_fetch_bars(self, context: LiveContext) -> int:
         bars = max(120, int(self._strategy_config().get("bars_to_fetch", 360)))
         window = int(context.engine.parameters.get("zone_window_bars", 0) or 0)
         if window > 0:
             # The zone window needs its own candles plus warm-up for ATR, average body and swings.
             bars = max(bars, window + WINDOW_WARMUP_BARS)
+        return bars
+
+    def _incremental_fetch_bars(self, context: LiveContext, now_utc: datetime, full: int) -> int | None:
+        """Candles to request after the first fetch, or None when the full history is needed again."""
+        if not context.bootstrapped or not context.last_closed_candle:
+            return None
+        minutes = self._timeframe_minutes(context.timeframe)
+        elapsed = (pd.Timestamp(now_utc) - pd.Timestamp(context.last_closed_candle)).total_seconds() / 60.0
+        if elapsed < 0:
+            return None
+        bars = int(math.ceil(elapsed / minutes)) + INCREMENTAL_OVERLAP_BARS
+        return bars if bars < full else None
+
+    @staticmethod
+    def _frame_overlaps(frame: pd.DataFrame, last_closed: str) -> bool:
+        if frame is None or frame.empty:
+            return False
+        column = "time" if "time" in frame.columns else "timestamp"
+        return bool(pd.to_datetime(frame[column], utc=True).min() <= pd.Timestamp(last_closed))
+
+    def _fetch_frame(self, context: LiveContext, now_utc: datetime) -> pd.DataFrame:
+        connector = self._connector(context.logical_symbol)
+        full = self._full_fetch_bars(context)
+        incremental = self._incremental_fetch_bars(context, now_utc, full)
+        if incremental is not None:
+            # Only the newest candles: the engine already holds everything older.
+            if context.timeframe == "M45":
+                source = connector.fetch_rates("M15", incremental * 3 + 6, min_rows=1)
+                if self._frame_overlaps(source, str(context.last_closed_candle)):
+                    self.last_scan_bars += len(source)
+                    return aggregate_m45(source, now_utc=now_utc).tail(incremental).reset_index(drop=True)
+            else:
+                frame = connector.fetch_rates(context.timeframe, incremental, min_rows=1)
+                if self._frame_overlaps(frame, str(context.last_closed_candle)):
+                    self.last_scan_bars += len(frame)
+                    return frame
+            self._log("lebprime_incremental_fetch_gap", {"context": context.key, "bars": incremental, "last_closed_candle": context.last_closed_candle}, level="WARNING")
         if context.timeframe == "M45":
-            source = connector.fetch_rates("M15", bars * 3 + 6, min_rows=3)
-            return aggregate_m45(source, now_utc=now_utc).tail(bars).reset_index(drop=True)
-        return connector.fetch_rates(context.timeframe, bars, min_rows=1)
+            source = connector.fetch_rates("M15", full * 3 + 6, min_rows=3)
+            self.last_scan_bars += len(source)
+            return aggregate_m45(source, now_utc=now_utc).tail(full).reset_index(drop=True)
+        frame = connector.fetch_rates(context.timeframe, full, min_rows=1)
+        self.last_scan_bars += len(frame)
+        return frame
 
     def scan_once(
         self,
@@ -298,6 +353,8 @@ class LebPrimeLiveService:
             started, _ = self.start()
             if not started:
                 return self.status_snapshot()
+        scan_started = time.monotonic()
+        self.last_scan_bars = 0
         for context in self.contexts.values():
             try:
                 frame = self._fetch_frame(context, now)
@@ -317,6 +374,7 @@ class LebPrimeLiveService:
                 context.last_scan_time = now.isoformat()
                 context.heartbeat = now.isoformat()
                 self._persist_context(context, now)
+            self._run_stop_manager_safely()
         self._refresh_spread_status(now)
         if self.live_requested:
             self._reconcile_broker_execution(now)
@@ -324,6 +382,8 @@ class LebPrimeLiveService:
             self._refresh_risk_guard(now)
             self._apply_order_window_guards(now)
         self._persist_runtime_state(True, None, now)
+        self.last_scan_seconds = round(time.monotonic() - scan_started, 3)
+        self._log("lebprime_scan_completed", {"seconds": self.last_scan_seconds, "contexts": len(self.contexts), "bars_fetched": self.last_scan_bars, "pending_stops": len(self._pending_stops)})
         return self.status_snapshot()
 
     def process_frame(
@@ -1680,25 +1740,160 @@ class LebPrimeLiveService:
             self._log("lebprime_orphan_position_adopted", state, level="ERROR")
         if level is None:
             return
-        spec = connector.get_symbol_spec() if hasattr(connector, "get_symbol_spec") else {}
-        tick_size = float(spec.get("trade_tick_size") or spec.get("point") or 0.0) if spec else 0.0
-        digits = int(spec.get("digits", 5)) if spec else 5
-        if tick_size > 0:
-            level = round(round(level / tick_size) * tick_size, digits)
-        if current_sl and (level - current_sl) * direction <= 1e-12:
+        action = self._apply_protective_stop(connector, position, side, level, comment="LP340-ORPHAN-TRAIL")
+        if action["action"] == "move_stop_skipped" and action.get("reason") == "BROKER_STOP_ALREADY_TIGHTER":
+            self._pending_stops.pop(position_ticket, None)
             return  # the broker stop is already at least this tight
-        tick = connector.get_tick() if hasattr(connector, "get_tick") else None
-        exit_price = float(getattr(tick, "bid" if side == "BUY" else "ask", 0.0) or 0.0) if tick is not None else 0.0
-        if exit_price and (exit_price - level) * direction <= 0:
-            ok, result = connector.close_position(position_ticket, comment="LP340-ORPHAN-TRAIL")
-            self._log("lebprime_orphan_position_closed", {**state, "stop": level, "price": exit_price, "ok": bool(ok), "result": str(result)}, level="ERROR" if not ok else "INFO")
-            self._record_event(context, zone_id, "TRAIL_EXIT", now.isoformat(), price=exit_price, broker_order_id=ticket,
-                               metadata={"orphan": True, "reason": reason, "stop": level, "ok": bool(ok)})
+        self._track_pending_stop(context, zone_id, position, side, level, "LP340-ORPHAN-TRAIL", action)
+        level = float(action.get("sl", level))
+        ok = bool(action.get("ok", False))
+        if action["action"] == "close_at_market":
+            self._log("lebprime_orphan_position_closed", {**state, "stop": level, "price": action.get("price"), "ok": ok, "result": action.get("result")}, level="ERROR" if not ok else "INFO")
+            self._record_event(context, zone_id, "TRAIL_EXIT", now.isoformat(), price=action.get("price"), broker_order_id=ticket,
+                               metadata={"orphan": True, "reason": reason, "stop": level, "ok": ok})
             return
-        ok, result = connector.modify_position_sltp(position_ticket, sl=level, tp=None, comment="LP340-ORPHAN-TRAIL")
-        self._log("lebprime_orphan_stop_moved", {**state, "stop": level, "ok": bool(ok), "result": str(result)}, level="INFO" if ok else "ERROR")
+        if action["action"] not in {"move_stop", "move_stop_clamped"}:
+            self._log("lebprime_orphan_stop_deferred", {**state, **action}, level="WARNING")
+            return
+        self._log("lebprime_orphan_stop_moved", {**state, "stop": level, "ok": ok, "result": action.get("result")}, level="INFO" if ok else "ERROR")
         self._record_event(context, zone_id, "STOP_MOVED", now.isoformat(), price=level, broker_order_id=ticket,
-                           metadata={"orphan": True, "reason": reason, "ok": bool(ok), **{k: v for k, v in info.items() if k != "risk"}})
+                           metadata={"orphan": True, "reason": reason, "ok": ok, "clamped": action["action"] == "move_stop_clamped",
+                                     **{k: v for k, v in info.items() if k != "risk"}})
+
+    # ------------------------------------------------------------------ protective stops against live prices
+    @staticmethod
+    def _round_to_tick(price: float, tick_size: float, digits: int, mode: str = "nearest") -> float:
+        if tick_size <= 0:
+            return price
+        steps = price / tick_size
+        steps = math.floor(steps + 1e-9) if mode == "down" else math.ceil(steps - 1e-9) if mode == "up" else round(steps)
+        return round(steps * tick_size, digits)
+
+    def _apply_protective_stop(self, connector: Any, position: Any, side: str, stop: float, *, comment: str) -> dict[str, Any]:
+        """Send a tighter stop for an open position, checked against the live bid/ask first.
+
+        * price already through the stop (bid <= stop for a BUY, ask >= stop for a SELL) -> close at market,
+          because the engine's stop has traded and the broker would reject the SL anyway;
+        * stop closer to price than the broker minimum (stops/freeze level, plus one tick) -> the closest
+          stop the broker accepts is sent instead, and the action is marked not done so it is retried;
+        * stop not tighter than the broker SL -> nothing is sent (a stop is never loosened).
+        The returned action has ``done`` = the broker now holds the engine's stop (or the position is closed)."""
+        ticket = str(self._item_value(position, "ticket", "") or "")
+        direction = 1.0 if side == "BUY" else -1.0
+        try:
+            spec = connector.get_symbol_spec() if hasattr(connector, "get_symbol_spec") else {}
+        except Exception:
+            spec = {}
+        spec = spec or {}
+        point = float(spec.get("point") or 0.0)
+        tick_size = float(spec.get("trade_tick_size") or point or 0.0)
+        digits = int(spec.get("digits", 5)) if spec else 5
+        stop = self._round_to_tick(float(stop), tick_size, digits)
+        current_sl = float(self._item_value(position, "sl", 0.0) or 0.0)
+        base: dict[str, Any] = {"ticket": ticket, "sl": stop, "desired_sl": stop, "broker_sl": current_sl}
+        if current_sl and (stop - current_sl) * direction <= 1e-12:
+            return {**base, "action": "move_stop_skipped", "reason": "BROKER_STOP_ALREADY_TIGHTER", "ok": True, "done": True}
+        price = 0.0
+        try:
+            tick = connector.get_tick() if hasattr(connector, "get_tick") else None
+            price = float(getattr(tick, "bid" if side == "BUY" else "ask", 0.0) or 0.0) if tick is not None else 0.0
+        except Exception:
+            price = 0.0
+        if price > 0 and (price - stop) * direction <= 0:
+            try:
+                ok, result = connector.close_position(ticket, comment=comment)
+                return {**base, "action": "close_at_market", "price": price, "reason": "PRICE_THROUGH_STOP", "ok": bool(ok), "result": str(result), "done": bool(ok)}
+            except Exception as exc:
+                return {**base, "action": "close_at_market", "price": price, "reason": "PRICE_THROUGH_STOP", "ok": False, "error": str(exc), "done": False}
+        send = stop
+        clamped = False
+        if price > 0:
+            min_distance = max(int(spec.get("stops_level", 0) or 0), int(spec.get("freeze_level", 0) or 0)) * point + tick_size
+            limit = self._round_to_tick(price - direction * min_distance, tick_size, digits, "down" if side == "BUY" else "up")
+            if (stop - limit) * direction > 1e-12:
+                send, clamped = limit, True
+                if current_sl and (send - current_sl) * direction <= 1e-12:
+                    return {**base, "sl": send, "action": "move_stop_deferred", "price": price, "reason": "STOP_TOO_CLOSE_TO_PRICE", "ok": True, "done": False}
+        action = {**base, "sl": send, "action": "move_stop_clamped" if clamped else "move_stop", "price": price or None}
+        if clamped:
+            action["reason"] = "STOP_TOO_CLOSE_TO_PRICE"
+        elif price <= 0:
+            action["reason"] = "NO_LIVE_TICK"
+        try:
+            ok, result = connector.modify_position_sltp(ticket, sl=send, tp=None, comment=comment)
+            action.update({"ok": bool(ok), "result": str(result), "done": bool(ok) and not clamped})
+        except Exception as exc:
+            action.update({"ok": False, "error": str(exc), "done": False})
+        return action
+
+    def _track_pending_stop(self, context: LiveContext, zone_id: str, position: Any, side: str, stop: float, comment: str, action: dict[str, Any]) -> None:
+        ticket = str(self._item_value(position, "ticket", "") or "")
+        if not ticket:
+            return
+        if action.get("done"):
+            self._pending_stops.pop(ticket, None)
+            return
+        previous = self._pending_stops.get(ticket, {})
+        failures = 0 if action.get("ok", False) else int(previous.get("failures", 0)) + 1
+        delay = STOP_MANAGER_INTERVAL_SECONDS if not failures else min(STOP_MANAGER_MAX_BACKOFF_SECONDS, STOP_MANAGER_INTERVAL_SECONDS * 2 ** failures)
+        self._pending_stops[ticket] = {
+            "logical_symbol": context.logical_symbol, "context_key": context.key, "zone_id": zone_id, "side": side,
+            "stop": float(action.get("desired_sl", stop)), "comment": comment, "failures": failures,
+            "next_try": time.monotonic() + delay,
+        }
+        self._log("lebprime_stop_pending", {"context": context.key, "zone_id": zone_id, **action}, level="WARNING")
+
+    def _run_stop_manager_safely(self) -> None:
+        try:
+            self.manage_stops()
+        except Exception as exc:
+            self._log("lebprime_stop_manager_failed", {"error": str(exc)}, level="ERROR")
+
+    def manage_stops(self, *, force: bool = False) -> list[dict[str, Any]]:
+        """Retry engine stops the broker does not hold yet, against the live bid/ask (every ~1.5 s).
+
+        Only stops that were clamped to the broker minimum distance or failed to send are watched; a stop the
+        broker holds is the broker's job. Each retry closes at market if price has traded through the engine
+        stop, sends the engine stop if the broker accepts it now, or tightens the clamped stop as price moves
+        away. The trail itself is unchanged: it still only moves on candle closes in the engine."""
+        if not self._pending_stops or not self.started or not self.live_requested:
+            return []
+        clock = time.monotonic()
+        if not force and clock - self._last_stop_check < STOP_MANAGER_INTERVAL_SECONDS:
+            return []
+        self._last_stop_check = clock
+        actions: list[dict[str, Any]] = []
+        symbols = sorted({item["logical_symbol"] for item in self._pending_stops.values()})
+        for logical_symbol in symbols:
+            due = {ticket: item for ticket, item in self._pending_stops.items()
+                   if item["logical_symbol"] == logical_symbol and (force or item["next_try"] <= clock)}
+            if not due:
+                continue
+            connector = self._connector(logical_symbol)
+            try:
+                positions = {str(self._item_value(item, "ticket", "") or ""): item for item in connector.get_bot_positions()}
+            except Exception as exc:
+                self._log("lebprime_stop_manager_failed", {"symbol": logical_symbol, "error": str(exc)}, level="ERROR")
+                continue
+            for ticket, item in due.items():
+                position = positions.get(ticket)
+                if position is None:
+                    self._pending_stops.pop(ticket, None)
+                    self._log("lebprime_stop_watch_ended", {"context": item["context_key"], "zone_id": item["zone_id"], "ticket": ticket, "reason": "POSITION_CLOSED"})
+                    continue
+                action = self._apply_protective_stop(connector, position, item["side"], item["stop"], comment=item["comment"])
+                action.update({"context": item["context_key"], "zone_id": item["zone_id"], "source": "stop_manager"})
+                if action["action"] != "move_stop_deferred":
+                    actions.append(action)
+                    level = "INFO" if action.get("ok") else "ERROR"
+                    self._log("lebprime_stop_manager_action", action, level=level)
+                if action.get("done"):
+                    self._pending_stops.pop(ticket, None)
+                    continue
+                failures = 0 if action.get("ok", False) else int(item.get("failures", 0)) + 1
+                delay = STOP_MANAGER_INTERVAL_SECONDS if not failures else min(STOP_MANAGER_MAX_BACKOFF_SECONDS, STOP_MANAGER_INTERVAL_SECONDS * 2 ** failures)
+                item.update({"failures": failures, "next_try": clock + delay})
+        return actions
 
     @staticmethod
     def _offset(connector: Any) -> int:
@@ -1791,26 +1986,17 @@ class LebPrimeLiveService:
                     actions.append(self._cancel_broker_entry(context, zone, entry, event_type))
             return actions
         if event_type == "STOP_MOVED":
-            # Trail exit: move the broker SL of the open Entry 1 position (break-even, then trailing).
+            # Trail exit: move the broker SL of the open Entry 1 position (break-even, then trailing). The new
+            # stop is checked against the live bid/ask first (see _apply_protective_stop); a stop the broker
+            # cannot take yet stays with the stop manager, which retries it every couple of seconds.
             stop = float(event_price) if (event_price := payload.get("stop_moved_to")) is not None else None
             if stop is None:
                 return actions
-            spec = connector.get_symbol_spec() if positions else {}
-            tick = float(spec.get("trade_tick_size") or spec.get("point") or 0.0) if spec else 0.0
-            digits = int(spec.get("digits", 5)) if spec else 5
-            if tick > 0:
-                stop = round(round(stop / tick) * tick, digits)
-            direction = 1.0 if payload.get("side") == "BUY" else -1.0
+            side = "BUY" if payload.get("side") == "BUY" else "SELL"
             for position in positions:
-                current_sl = float(getattr(position, "sl", 0.0) or 0.0)
-                if current_sl and (stop - current_sl) * direction <= 1e-12:
-                    actions.append({"action": "move_stop_skipped", "ticket": str(getattr(position, "ticket", "")), "sl": stop, "broker_sl": current_sl, "reason": "BROKER_STOP_ALREADY_TIGHTER"})
-                    continue
-                try:
-                    ok, result = connector.modify_position_sltp(getattr(position, "ticket"), sl=stop, tp=None, comment="LP340-TRAIL")
-                    actions.append({"action": "move_stop", "ticket": str(getattr(position, "ticket", "")), "sl": stop, "ok": bool(ok), "result": str(result)})
-                except Exception as exc:
-                    actions.append({"action": "move_stop", "ticket": str(getattr(position, "ticket", "")), "sl": stop, "ok": False, "error": str(exc)})
+                action = self._apply_protective_stop(connector, position, side, stop, comment="LP340-TRAIL")
+                self._track_pending_stop(context, zone.engine_zone_id, position, side, stop, "LP340-TRAIL", action)
+                actions.append(action)
             return actions
         if event_type in TRADE_EXIT_EVENTS:
             for position in positions:
@@ -1934,6 +2120,9 @@ class LebPrimeLiveService:
             "service_pid": runtime_state.get("pid"),
             "contexts": contexts,
             "context_count": len(contexts),
+            "last_scan_seconds": self.last_scan_seconds,
+            "last_scan_bars": self.last_scan_bars,
+            "pending_stops": len(self._pending_stops),
             "symbols": self._selected_symbols(),
             "timeframes": self._selected_timeframes(),
             **{key: value for key, value in snapshot.items() if key != "contexts"},
