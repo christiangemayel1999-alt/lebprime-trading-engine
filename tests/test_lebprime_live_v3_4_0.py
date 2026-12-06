@@ -26,6 +26,7 @@ def _config(*, enabled: bool = False, mode: str = "DRY") -> dict:
             "timeframes": ["M1", "M3", "M5", "M15", "M30", "M45"],
             "parameters": {"gold_buffer": 1.0, "us30_buffer": 30.0, "nas_buffer": 15.0},
             "max_spread_points": 25.0,
+            "rollover_guard": {"enabled": False},  # tests run at any time of the week
         },
         "execution": {"max_spread_points": 25.0},
     }

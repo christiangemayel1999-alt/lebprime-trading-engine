@@ -107,27 +107,48 @@ def test_unhealthy_context_is_not_touched(tmp_path):
     assert connector.modified == [] and connector.closed == []
 
 
-def test_orphaned_pending_order_is_cancelled_owned_one_is_kept(tmp_path):
+def _pending_setup(tmp_path):
     config = _config(enabled=True, mode="LIVE")
-    config["lebprime_v3_4_0"]["parameters"].update(TRAIL)
+    config["lebprime_v3_4_0"]["parameters"].update({**TRAIL, "zone_window_bars": 500})
     connectors = {}
     service = LebPrimeLiveService(config, tmp_path / "live.db", risk_manager=_FakeRiskManager(), risk_state={},
                                   connector_factory=lambda m: connectors.setdefault(m.logical_symbol, _Connector(m)))
     assert service.start()[0]
     context = service.contexts["XAUUSD-M1"]
-    orphan = _zone("XAU-1M-B-0917-LEB08", "DEMAND", "XAUUSD", "M1", 100, 101)
-    owned = _zone("XAU-1M-S-0917-LEB09", "SUPPLY", "XAUUSD", "M1", 120, 121)
-    service._register_limit(context, orphan, _limit_event(orphan), execute=True)
-    service._register_limit(context, owned, _limit_event(owned), execute=True)
-    context.engine._zones = [owned]
+    zones = {
+        "orphan": _zone("XAU-1M-B-0917-LEB08", "DEMAND", "XAUUSD", "M1", 100, 101),
+        "nostop": _zone("XAU-1M-B-0917-LEB10", "DEMAND", "XAUUSD", "M1", 90, 91),
+        "owned": _zone("XAU-1M-S-0917-LEB09", "SUPPLY", "XAUUSD", "M1", 120, 121),
+        "ended": _zone("XAU-1M-S-0917-LEB11", "SUPPLY", "XAUUSD", "M1", 130, 131),
+    }
+    for zone in zones.values():
+        service._register_limit(context, zone, _limit_event(zone), execute=True)
+    connector = connectors["XAUUSD"]
+    for order in connector.pending:
+        order.sl = 0.0 if order.comment == service.repository.broker_entry(zones["nostop"].engine_zone_id, 1)["comment"] else 99.0
+    zones["ended"].terminal_state = "EXPIRED"
+    context.engine._zones = [zones["owned"], zones["ended"]]
     for item in service.contexts.values():
         item.bootstrapped, item.status = True, "HEALTHY"
-    connector = connectors["XAUUSD"]
-    orphan_ticket = service.repository.broker_entry(orphan.engine_zone_id, 1)["mt5_order_ticket"]
-    service._manage_orphaned_broker_entries(NOW)
-    assert connector.canceled == [str(orphan_ticket)]
-    assert service.repository.broker_entry(orphan.engine_zone_id, 1)["broker_status"] == "CANCELLED"
-    assert service.repository.broker_entry(owned.engine_zone_id, 1)["broker_status"] == "PENDING"
+    ticket = lambda key: str(service.repository.broker_entry(zones[key].engine_zone_id, 1)["mt5_order_ticket"])
+    return service, connector, zones, ticket
+
+
+def test_valid_orphaned_pending_order_is_kept_and_protected_on_fill(tmp_path):
+    service, connector, zones, ticket = _pending_setup(tmp_path)
+    service._manage_orphaned_broker_entries(NOW)            # 5 min after the limit; window 500 x M1
+    # kept: the orphan with its stop and the engine-owned one; cancelled: no stop, and the zone the engine expired
+    assert sorted(connector.canceled) == sorted([ticket("nostop"), ticket("ended")])
+    assert service.repository.broker_entry(zones["orphan"].engine_zone_id, 1)["failure_reason"] == "ORPHAN_PENDING_KEPT"
+    assert service.repository.broker_entry(zones["owned"].engine_zone_id, 1)["broker_status"] == "PENDING"
+
+
+def test_orphaned_pending_order_older_than_the_zone_window_is_cancelled(tmp_path):
+    service, connector, zones, ticket = _pending_setup(tmp_path)
+    service._manage_orphaned_broker_entries(datetime(2026, 9, 17, 16, 30, tzinfo=timezone.utc))   # > 500 min old
+    assert ticket("orphan") in connector.canceled
+    assert service.repository.broker_entry(zones["orphan"].engine_zone_id, 1)["broker_status"] == "CANCELLED"
+    assert ticket("owned") not in connector.canceled
 
 
 def test_engine_stop_move_never_loosens_the_broker_stop(tmp_path):
