@@ -1,6 +1,7 @@
 /* global window, document, fetch */
 (function () {
     const state = {
+        tradesPage: { page: 1, size: 25 },
         config: window.__INITIAL_CONFIG__ || {},
         configMetadata: {},
         modeControl: { loading: false, error: null, mode: {}, options: [] },
@@ -1025,9 +1026,65 @@ const brokerEntries = asArray(status.broker_entries);
             </div>`;
     }
 
+    const TRADE_PAGE_SIZES = [25, 50, 100, 0];   // 0 = all
+
+    function tradesPageSlice(trades) {
+        const size = TRADE_PAGE_SIZES.includes(state.tradesPage.size) ? state.tradesPage.size : 25;
+        const pages = size ? Math.max(1, Math.ceil(trades.length / size)) : 1;
+        const page = Math.min(Math.max(1, Math.floor(num(state.tradesPage.page, 1))), pages);
+        state.tradesPage.page = page;
+        const start = size ? (page - 1) * size : 0;
+        const rows = size ? trades.slice(start, start + size) : trades;
+        return { rows, page, pages, size, start, total: trades.length };
+    }
+
+    function tradesPager(info) {
+        if (!info.total) return "";
+        const end = info.start + info.rows.length;
+        const nums = [];
+        for (let p = 1; p <= info.pages; p += 1) {
+            if (p === 1 || p === info.pages || Math.abs(p - info.page) <= 2) nums.push(p);
+            else if (nums[nums.length - 1] !== "...") nums.push("...");
+        }
+        const item = (label, page, { disabled = false, active = false, aria = "" } = {}) =>
+            `<li class="page-item${disabled ? " disabled" : ""}${active ? " active" : ""}"><button type="button" class="page-link" data-trades-page="${page}"${disabled ? " disabled" : ""}${active ? ' aria-current="page"' : ""}${aria ? ` aria-label="${aria}"` : ""}>${label}</button></li>`;
+        const links = info.pages > 1 ? `<nav aria-label="Trades pages"><ul class="pagination pagination-sm mb-0 flex-wrap">
+                ${item("&laquo;", info.page - 1, { disabled: info.page <= 1, aria: "Previous page" })}
+                ${nums.map((p) => p === "..." ? `<li class="page-item disabled"><span class="page-link">&hellip;</span></li>` : item(p, p, { active: p === info.page })).join("")}
+                ${item("&raquo;", info.page + 1, { disabled: info.page >= info.pages, aria: "Next page" })}
+            </ul></nav>` : "";
+        const sizes = TRADE_PAGE_SIZES.map((n) => `<option value="${n}"${n === info.size ? " selected" : ""}>${n ? n : "All"}</option>`).join("");
+        return `<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mt-2" data-trades-pager>
+                <div class="small text-secondary">Showing ${info.start + 1}-${end} of ${info.total} trades</div>
+                ${links}
+                <label class="small text-secondary d-flex align-items-center gap-1">Rows per page <select class="form-select form-select-sm w-auto" data-trades-size>${sizes}</select></label>
+            </div>`;
+    }
+
+    function bindTradesPager() {
+        const root = document.getElementById("section-trades");
+        if (!root || root.dataset.pagerBound) return;
+        root.dataset.pagerBound = "1";
+        root.addEventListener("click", (event) => {
+            const button = event.target.closest("[data-trades-page]");
+            if (!button || button.disabled) return;
+            state.tradesPage.page = Number(button.dataset.tradesPage) || 1;
+            safeRenderSection("section-trades", "Trades", renderTrades);
+        });
+        root.addEventListener("change", (event) => {
+            const select = event.target.closest("[data-trades-size]");
+            if (!select) return;
+            state.tradesPage = { page: 1, size: Number(select.value) || 0 };
+            select.blur();   // a focused control would make safeRenderSection skip the re-render
+            safeRenderSection("section-trades", "Trades", renderTrades);
+        });
+    }
+
     function renderTrades() {
         const history = state.lebprimeTrades || {};
         const trades = asArray(history.trades);
+        const pageInfo = tradesPageSlice(trades);
+        const pageRows = pageInfo.rows;
         const summary = asObject(history.summary);
         const positions = asArray(state.positions);
         document.getElementById("section-trades").innerHTML = `
@@ -1036,7 +1093,8 @@ const brokerEntries = asArray(status.broker_entries);
                 <div class="small text-secondary mb-3">From MT5 deals on this account (bot magic number), P&amp;L after commission and swap. Each row is one entry (Entry 1 or Entry 2).${history.ok === false ? ` <span class="text-warning">MT5: ${esc(history.message || "unavailable")}</span>` : ""}</div>
                 ${lebprimeTradeSummaryCards(summary)}
                 <div class="table-responsive"><table class="table table-sm strategy-table"><thead><tr><th>Opened (local)</th><th>Closed (local)</th><th>Symbol</th><th>Side</th><th>Entry</th><th>Lot</th><th>Open</th><th>Close</th><th>P&amp;L</th><th>Result</th><th>Exit</th><th>Zone</th><th>Time Machine</th></tr></thead>
-                <tbody>${trades.map((t) => `<tr><td>${formatTime(t.open_time)}</td><td>${formatTime(t.close_time)}</td><td>${esc(t.symbol)}</td><td>${esc(t.side)}</td><td>${esc(t.entry_label || "")}</td><td>${num(t.volume).toFixed(2)}</td><td>${esc(t.open_price)}</td><td>${t.close_price == null ? "-" : num(t.close_price).toFixed(2)}</td><td class="${num(t.pnl) >= 0 ? "text-success" : "text-danger"}">${num(t.pnl).toFixed(2)}</td><td>${t.result ? badge(t.result, t.result === "WIN" ? "success" : t.result === "LOSS" ? "danger" : "secondary") : badge(t.status, "warning")}</td><td>${esc(t.exit_reason || "-")}</td><td class="small">${esc(t.zone_id || (t.tracked_by_bot ? "" : "not in bot records"))}</td><td class="small text-nowrap">${tmDecisionCell(t.zone_id)}</td></tr>`).join("") || `<tr><td colspan="13" class="text-secondary">No LebPrime trades yet.</td></tr>`}</tbody></table></div>
+                <tbody>${pageRows.map((t) => `<tr><td>${formatTime(t.open_time)}</td><td>${formatTime(t.close_time)}</td><td>${esc(t.symbol)}</td><td>${esc(t.side)}</td><td>${esc(t.entry_label || "")}</td><td>${num(t.volume).toFixed(2)}</td><td>${esc(t.open_price)}</td><td>${t.close_price == null ? "-" : num(t.close_price).toFixed(2)}</td><td class="${num(t.pnl) >= 0 ? "text-success" : "text-danger"}">${num(t.pnl).toFixed(2)}</td><td>${t.result ? badge(t.result, t.result === "WIN" ? "success" : t.result === "LOSS" ? "danger" : "secondary") : badge(t.status, "warning")}</td><td>${esc(t.exit_reason || "-")}</td><td class="small">${esc(t.zone_id || (t.tracked_by_bot ? "" : "not in bot records"))}</td><td class="small text-nowrap">${tmDecisionCell(t.zone_id)}</td></tr>`).join("") || `<tr><td colspan="13" class="text-secondary">No LebPrime trades yet.</td></tr>`}</tbody></table></div>
+                ${tradesPager(pageInfo)}
             </div></div>
             <div class="card border-0 shadow-sm"><div class="card-body">
                 <h2 class="h5">Open Positions</h2>
@@ -1859,6 +1917,7 @@ const brokerEntries = asArray(status.broker_entries);
     }
 
     function bindTabs() {
+        bindTradesPager();
         document.querySelectorAll("#dashboard-tabs .nav-link").forEach((button) => {
             button.addEventListener("click", () => activateSection(button.dataset.section));
         });
@@ -1895,7 +1954,7 @@ const brokerEntries = asArray(status.broker_entries);
             "section-strategies":[state.config.lebprime_v3_4_0,state.lebprimeLive],
             "section-risk":[state.config.risk,state.config.exit],
             "section-config":[state.config.dashboard,state.configMetadata,state.status.control?.last_config_apply,isReadonly()],
-            "section-trades":[state.lebprimeTrades,state.positions],
+            "section-trades":[state.lebprimeTrades,state.positions,state.tradesPage],
             "section-performance":[state.status.runtime?.daily_performance,state.lebprimeTrades],
             "section-indicator-lab":[state.indicatorLab,state.jobs,state.indicatorLabUi.message,state.indicatorLabUi.error],
             "section-health":[state.status.control,state.status.runtime,state.jobs,state.workerStatus],
