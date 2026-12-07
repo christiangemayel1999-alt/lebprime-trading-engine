@@ -9,4 +9,11 @@ if [[ ! -f "$unix_path" ]]; then
   exit 1
 fi
 # /portable keeps the terminal's data next to the program inside the prefix.
-exec wine "$LEBPRIME_MT5_TERMINAL_PATH" /portable
+status=0
+wine "$LEBPRIME_MT5_TERMINAL_PATH" /portable || status=$?
+# MT5 LiveUpdate: when a new build is out the terminal exits (code 0) and hands over to its updater, which installs
+# the build and starts the terminal again. If this script ended here, systemd would treat the service as stopped
+# and kill the updater half way, over and over (6 Dec 23:00: start-limit hit, gateway and bot down). Stay alive
+# until every process in the Wine prefix has exited.
+WINEPREFIX="$WINEPREFIX" wineserver -w || true
+exit "$status"
