@@ -124,6 +124,12 @@ class LiveContext:
         return f"{self.logical_symbol}-{self.timeframe}"
 
 
+ORDER_WINDOW_REASONS = {"ROLLOVER_GUARD", "WEEKEND_GUARD", "OUTSIDE_TRADE_HOURS"}
+WINDOW_CANCEL_PREFIX = "WINDOW_CANCELLED:"
+WINDOW_RESTORE_PREFIX = "WINDOW_RESTORE_REQUESTED:"
+WINDOW_RESTORE_RETRY_SECONDS = 60
+
+
 class LebPrimeLiveService:
     """Own isolated engine contexts and bridge validated events to execution."""
 
@@ -381,6 +387,8 @@ class LebPrimeLiveService:
             self._manage_orphaned_broker_entries(now)
             self._refresh_risk_guard(now)
             self._apply_order_window_guards(now)
+            if execution_enabled and not execution_block_reason:
+                self._restore_window_cancelled_zones(now)
         self._persist_runtime_state(True, None, now)
         self.last_scan_seconds = round(time.monotonic() - scan_started, 3)
         self._log("lebprime_scan_completed", {"seconds": self.last_scan_seconds, "contexts": len(self.contexts), "bars_fetched": self.last_scan_bars, "pending_stops": len(self._pending_stops)})
@@ -849,7 +857,7 @@ class LebPrimeLiveService:
     def _item_value(item: Any, name: str, default: Any = None) -> Any:
         return item.get(name, default) if isinstance(item, dict) else getattr(item, name, default)
 
-    def _find_existing_broker_evidence(self, connector: Any, comment: str) -> dict[str, Any] | None:
+    def _find_existing_broker_evidence(self, connector: Any, comment: str, *, ignore_history_tickets: set[str] | None = None) -> dict[str, Any] | None:
         sources = (
             ("PENDING", "get_pending_orders"),
             ("ORDER_HISTORY", "get_bot_order_history"),
@@ -862,6 +870,8 @@ class LebPrimeLiveService:
                 if str(self._item_value(item, "comment", "") or "") != comment:
                     continue
                 ticket = self._item_value(item, "order") or self._item_value(item, "ticket")
+                if status == "ORDER_HISTORY" and ignore_history_tickets and str(ticket or "") in ignore_history_tickets:
+                    continue  # the order this window restoration replaces (a fill would still show as a deal)
                 evidence = {"broker_status": status, "mt5_order_ticket": str(ticket or "")}
                 if status == "FILLED":
                     evidence.update(
@@ -911,7 +921,9 @@ class LebPrimeLiveService:
                 )
                 continue
             comment = self._order_comment(zone.engine_zone_id, label)
-            evidence = self._find_existing_broker_evidence(connector, comment)
+            restore_reason = str((existing or {}).get("failure_reason") or "")
+            replaced = {restore_reason.split(":", 1)[1]} if restore_reason.startswith(WINDOW_RESTORE_PREFIX) and ":" in restore_reason else None
+            evidence = self._find_existing_broker_evidence(connector, comment, ignore_history_tickets=replaced)
             if evidence is not None:
                 recovered = self._broker_entry_payload(context, zone, entry_number, entry, status=evidence["broker_status"], eligible=True, **{key: value for key, value in evidence.items() if key != "broker_status"})
                 self.repository.upsert_broker_entry(recovered)
@@ -1566,6 +1578,62 @@ class LebPrimeLiveService:
                     if owner is not None:
                         self._cancel_broker_entry(owner, SimpleZone(str(entry["zone_id"])), entry, reason)
 
+    def _restore_window_cancelled_zones(self, now: datetime) -> int:
+        """Re-place zones whose order the rollover / weekend / trade-hours window cancelled or skipped.
+
+        Before 8 Dec 2026 every resting LIMIT cancelled at 21:45 UTC (16:45 New York) stayed off the broker for
+        good, and zones created inside the window were never sent, although the engine still held them
+        untouched. A zone qualifies only while the engine has neither activated nor ended it (the engine
+        activates a buy on a bid touch, before the ask can reach the limit, so an untouched zone was never
+        filled) and while it is younger than ``max_pending_minutes`` when that is set. The normal guarded
+        placement path then repeats every admission, duplicate, risk and price check."""
+        if self._rollover_reason(now) or self._trade_hours_reason(now) or self.risk_guard.get("blocked"):
+            return 0
+        tried: dict[str, datetime] = self.__dict__.setdefault("_window_restore_tried", {})
+        max_age = int(self._strategy_config().get("max_pending_minutes", 0) or 0)
+        restored = 0
+        for context in self.contexts.values():
+            if not context.bootstrapped or context.status != "HEALTHY":
+                continue
+            for zone in context.engine.zones():
+                if zone.terminal_state or zone.activated_bar_index is not None:
+                    continue
+                entries = self.repository.broker_entries_for_zone(zone.engine_zone_id)
+                if not entries or not all(self._window_restorable(entry) for entry in entries):
+                    continue
+                last = tried.get(zone.engine_zone_id)
+                if last is not None and (now - last).total_seconds() < WINDOW_RESTORE_RETRY_SECONDS:
+                    continue
+                if max_age > 0:
+                    created = pd.to_datetime(zone.limit_created_time, utc=True, errors="coerce")
+                    if not pd.isna(created) and pd.Timestamp(now) - created >= pd.Timedelta(minutes=max_age):
+                        continue
+                tried[zone.engine_zone_id] = now
+                for entry in entries:
+                    old_ticket = str(entry.get("mt5_order_ticket") or "")
+                    entry.update({"broker_status": "NOT_PLACED", "mt5_order_ticket": None, "execution_eligible": 1, "historical": 0,
+                                  "failure_reason": f"{WINDOW_RESTORE_PREFIX}{old_ticket}", "updated_at": now.isoformat()})
+                    self.repository.upsert_broker_entry(entry)
+                row = self.repository.zone(zone.engine_zone_id) or self._zone_payload(context, zone, now.isoformat())
+                row["execution_status"] = "PRIMARY_PENDING"
+                row["updated_at"] = now.isoformat()
+                self.repository.upsert_zone(row)
+                self._log("lebprime_window_restore", {"context": context.key, "zone_id": zone.engine_zone_id})
+                self._execute_primary(context, zone, row)
+                restored += 1
+        return restored
+
+    def _window_restorable(self, entry: dict[str, Any]) -> bool:
+        reason = str(entry.get("failure_reason") or "")
+        status = entry.get("broker_status")
+        if status == "CANCELLED":
+            if reason.startswith(WINDOW_CANCEL_PREFIX):
+                return True
+            # Rows cancelled before the reason was recorded: a cancel confirmed inside a window was that window's.
+            closed = pd.to_datetime(entry.get("broker_closed_at"), utc=True, errors="coerce")
+            return not reason and not pd.isna(closed) and self._rollover_reason(closed.to_pydatetime()) is not None
+        return status == "BLOCKED_PRECHECK" and reason in ORDER_WINDOW_REASONS and not entry.get("mt5_order_ticket")
+
     # ------------------------------------------------------------------ orphaned broker orders / positions
     def _engine_owned_zones(self) -> dict[str, dict[str, ZoneRecord]]:
         """Zones each healthy, bootstrapped context still manages (no terminal state), keyed by context."""
@@ -2016,7 +2084,8 @@ class LebPrimeLiveService:
             if confirmed and hasattr(connector, "get_pending_orders"):
                 confirmed = not any(str(self._item_value(item, "ticket", "") or "") == ticket for item in connector.get_pending_orders())
             if confirmed:
-                entry.update({"broker_status": "CANCELLED", "broker_closed_at": _utc_now().isoformat(), "failure_reason": None, "updated_at": _utc_now().isoformat()})
+                # Window cancellations keep their reason so the zone can be re-placed when the window ends.
+                entry.update({"broker_status": "CANCELLED", "broker_closed_at": _utc_now().isoformat(), "failure_reason": f"{WINDOW_CANCEL_PREFIX}{reason}" if reason in ORDER_WINDOW_REASONS else None, "updated_at": _utc_now().isoformat()})
                 self.repository.upsert_broker_entry(entry)
                 self._log("lebprime_pending_order_cancelled", {"context": context.key, "zone_id": zone.engine_zone_id, "entry_number": entry["entry_number"], "ticket": ticket, "reason": reason})
             else:
