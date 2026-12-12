@@ -1453,17 +1453,19 @@ class LebPrimeLiveService:
         return now.astimezone(ZoneInfo("America/New_York"))
 
     def _rollover_reason(self, now: datetime) -> str | None:
-        """Daily rollover (16:45-18:15 New York) and weekend (Fri 16:30 to Sun 18:15 New York) windows.
+        """Daily rollover (16:30-18:15 New York) and weekend (Fri 16:30 to Sun 18:15 New York) windows.
 
         Spreads widen and prices gap there; resting limits fill on bad prices (11/11 exits 21:45-23:30 UTC lost in
-        the 30 Nov - 4 Dec week). New York time follows US daylight saving like the broker's server."""
+        the 30 Nov - 4 Dec week). The daily window used to start at 16:45; on 9 Dec 2026 six index limits filled at
+        16:40 New York (21:40 UTC) in the pre-close spike and stopped out within 10 s for -6.7R, so it now starts at
+        16:30. New York time follows US daylight saving like the broker's server."""
         cfg = self._strategy_config().get("rollover_guard", {})
         cfg = cfg if isinstance(cfg, dict) else {}
         if not bool(cfg.get("enabled", True)):
             return None
         ny = self._ny(now)
         minute = ny.hour * 60 + ny.minute
-        start = int(cfg.get("daily_start_ny_minute", 16 * 60 + 45))
+        start = int(cfg.get("daily_start_ny_minute", 16 * 60 + 30))
         end = int(cfg.get("daily_end_ny_minute", 18 * 60 + 15))
         friday = int(cfg.get("friday_start_ny_minute", 16 * 60 + 30))
         weekday = ny.weekday()  # Mon 0 .. Sun 6
@@ -1558,8 +1560,11 @@ class LebPrimeLiveService:
 
     def _apply_order_window_guards(self, now: datetime) -> None:
         """Cancel resting LIMITs during the rollover / weekend window, outside trade hours, or past
-        ``lebprime_v3_4_0.max_pending_minutes`` (age since the order was placed). Positions are not touched."""
+        ``lebprime_v3_4_0.max_pending_minutes`` (age since the order was placed). Open positions are closed
+        once the weekend window starts (``rollover_guard.close_positions_before_weekend``, default on)."""
         window = self._rollover_reason(now) or self._trade_hours_reason(now)
+        if window == "WEEKEND_GUARD":
+            self._close_positions_before_weekend()
         max_age = int(self._strategy_config().get("max_pending_minutes", 0) or 0)
         if not window and max_age <= 0:
             return
@@ -1577,6 +1582,39 @@ class LebPrimeLiveService:
                     owner = self.contexts.get(str(entry.get("context_key"))) or context
                     if owner is not None:
                         self._cancel_broker_entry(owner, SimpleZone(str(entry["zone_id"])), entry, reason)
+
+    def _close_positions_before_weekend(self) -> int:
+        """Close the bot's open positions when the weekend window starts (Fri 16:30 New York).
+
+        The pending-order guard never touched positions, so a fill shortly before the weekend stayed open over the
+        weekend gap with only its broker SL (XAUUSD 48193960, filled Fri 11 Dec 21:28 UTC). The risk config's
+        ``weekend_protection.close_open_positions`` was not read by this strategy path. Only positions with this
+        bot's magic number are closed; each close is logged."""
+        cfg = self._strategy_config().get("rollover_guard", {})
+        cfg = cfg if isinstance(cfg, dict) else {}
+        if not bool(cfg.get("close_positions_before_weekend", True)):
+            return 0
+        closed = 0
+        seen: set[str] = set()
+        for logical_symbol in self._selected_symbols():
+            try:
+                connector = self._connector(logical_symbol)
+                positions = connector.get_bot_positions() if hasattr(connector, "get_bot_positions") else []
+            except Exception as exc:
+                self._log("lebprime_weekend_close_failed", {"symbol": logical_symbol, "error": str(exc)}, level="ERROR")
+                continue
+            for position in positions or []:
+                ticket = str(self._item_value(position, "ticket", "") or "")
+                if not ticket or ticket in seen:
+                    continue
+                seen.add(ticket)
+                try:
+                    ok, result = connector.close_position(self._item_value(position, "ticket", ticket), comment="LP340-WEEKEND")
+                except Exception as exc:
+                    ok, result = False, exc
+                closed += int(bool(ok))
+                self._log("lebprime_weekend_close", {"symbol": logical_symbol, "ticket": ticket, "ok": bool(ok), "result": str(result)}, level="WARNING" if ok else "ERROR")
+        return closed
 
     def _restore_window_cancelled_zones(self, now: datetime) -> int:
         """Re-place zones whose order the rollover / weekend / trade-hours window cancelled or skipped.
