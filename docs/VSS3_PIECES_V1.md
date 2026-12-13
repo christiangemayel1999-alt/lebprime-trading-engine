@@ -144,3 +144,98 @@ The 30-pip minimum stop conflicts with the VSS3 stops on silver, WTI and EURUSD 
 vs minimum 0.30 / 0.30 / 0.0030): almost all of their VSS3 orders are refused, as V1 already refuses all EURUSD and most silver /
 WTI zones today. Without the minimum (`/var/lib/lebprime/reports/v1vss3/TABLES_NO_MINSL.md`) all five on is -36.8R before and
 -760.5R after costs (silver -508R, WTI -114R after costs). The rule is kept.
+
+---
+
+# Gold M30/M45/H1: V1 set up like the VSS3 variant that was positive after costs (13 Dec 2026, evening)
+
+Christian, 13 Dec 20:23 UTC: "Make the V1 the closer to vss3 that made profit".
+
+## Which VSS3 variant made the profit
+The corrected gold 2020-26 replica tests (`reports/vss3_livetrail_2020_2026`, gap-fill fix and bad-print filter applied) had only one
+group of cells positive after costs: **L1 on M30 / M45 / H1** (M30 +73R, M45 +199R, H1 +158R; with NFP/CPI/FOMC +-30 min removed
++140 / +183 / +363R). L1 is:
+- zones: VSS3 **type A** (the replica's default zone), **type B** ("first of 4") and **flips** of both; LIMIT at the near edge;
+  SL = far edge +- $2. No LebPrime zones.
+- initial stop: VSS3 **candle close** (a close beyond the SL with at least half the body beyond, exit at that close); no broker stop.
+- exit: the V1 trail (from +1R, best high/low - 1 x ATR14, moved at the candle close only if beyond the close; a broker stop once
+  moved); no TP, no partial close.
+- LIMITs never expire: a LIMIT waits until price comes back, however long that takes.
+
+## What this branch adds for it
+| parameter | engine default | in the gold config | rule |
+|---|---|---|---|
+| `vss3_type_a_zones` | false | true | type A zones, a port of the replica's zone code (vss3match `nsim._run`, "A" settings): 4 momentum candles in a row (body >= 0.5 x 20-candle average body), zone = the candle 5 back, clamped to 1 x ATR(20) around its middle, overlapping same-side zones merged every candle, LIMIT once the zone is 10 candles old and a candle prints wholly beyond it, closing >= `vss3_type_a_min_dist_pct` (0.15) % away. Unit test: the LIMITs equal the replica's prints exactly on two random walks (gold M30, US30 H1) |
+| `vss3_close_stop` | false | true | with the Trail exit, the first stop acts at the candle close (half the body beyond, exit at that close) until the trail moves it; the broker holds an emergency stop `hard_stop_beyond_r` x risk beyond the SL |
+| `hard_stop_beyond_r` | 1.0 | 1.0 | existing parameter, now also used by `vss3_close_stop` (0 = no broker stop at all, as in the replica) |
+| `vss3_lebprime_zones` | true | false | false = the LebPrime zones place no LIMITs; only the VSS3 zones trade |
+| timeframe `H1` | | on | added to the V1 timeframes (`services/lebprime_live/timeframes.py`; the service now counts H1 as 60 minutes) |
+
+The ready-to-merge config is `deploy/lebprime_v3_4_0.vss3_gold.json`: XAUUSD only, M30/M45/H1 only (the other five symbols are listed
+under `_symbols_off`, not deleted), the switches above plus type B, flips, far-edge SL with the $2 gold buffer, and the unchanged V1
+trail. **News blackout: V1 has none** (no NFP/CPI/FOMC filter anywhere in the V1 code); it is not built here, the tables show the
+no-news numbers only as a what-if.
+
+## Replay 15 Jan 2020 - 11 Dec 2026 (sandbox, V1 engine on this branch, gold M30/M45/H1)
+Method: the V1 engine runs on M30/M45/H1 candles built from true-UTC M1 (the replica's data; 14 bad prints dropped, including
+26 Mar 2020 07:23). Its LIMITs, with the times it places and cancels them, are replayed on M1 bid/ask: fills on the ask for buys,
+the candle-close stop at the TF close from the candle after the fill (as the V1 engine does), the trail at TF closes, broker stops
+on touch (gaps exit at the open). No look-ahead. R = planned risk |LIMIT - SL|. Costs: M1 spread, $0.07/oz commission, swap
+long -0.67 / short +0.28 $/oz a night (Wednesday x3).
+
+Scripts: `/var/lib/lebprime/research/v1vss3/{prep2,engine_v1,trades2,rep2,repl_sum,gap}.py`; tables `rep2/TABLES.md`, `rep2/REPLICA.md`.
+
+### The gold config as V1 would trade it (1R emergency stop, $3 minimum stop, V1 rollover and weekend rules)
+| Year | trades | win % | net R before | net R after costs | avg win / avg loss R | BUY n / win % / R before / after | SELL n / win % / R before / after | max DD R after |
+|---|---|---|---|---|---|---|---|---|
+| 2020 | 284 | 50.0% | +6.4 | -3.1 | +1.17 / -1.12 | 177 / 46% / +2.2 / -5.4 | 107 / 56% / +4.2 / +2.3 | 31.8 |
+| 2021 | 281 | 55.9% | +22.9 | +9.2 | +1.27 / -1.42 | 152 / 58% / +40.8 / +31.4 | 129 / 53% / -17.8 / -22.2 | 41.2 |
+| 2022 | 367 | 57.2% | +27.8 | +17.9 | +1.13 / -1.33 | 187 / 55% / +13.8 / +5.4 | 180 / 60% / +13.9 / +12.5 | 31.0 |
+| 2023 | 289 | 43.9% | -62.8 | -70.5 | +1.24 / -1.36 | 153 / 44% / -1.7 / -8.7 | 136 / 43% / -61.1 / -61.8 | 83.9 |
+| 2024 | 342 | 50.9% | -14.4 | -22.9 | +1.19 / -1.32 | 192 / 49% / -0.6 / -8.9 | 150 / 53% / -13.8 / -14.0 | 52.6 |
+| 2025 | 1305 | 37.2% | -23.3 | -120.9 | +2.78 / -1.67 | 666 / 42% / +257.8 / +181.3 | 639 / 32% / -281.2 / -302.2 | 205.0 |
+| 2026 | 1327 | 30.4% | -175.3 | -222.8 | +3.77 / -1.83 | 656 / 31% / -39.1 / -58.3 | 671 / 30% / -136.2 / -164.5 | 287.7 |
+| **All** | 4195 | 40.5% | **-218.7** | **-413.2** | +2.26 / -1.62 | 2183 / 42% / +273.3 / +136.8 | 2012 / 39% / -492.0 / -550.0 | 525.9 |
+
+By TF, before -> after costs: M30 +41 -> -53 (1,971 trades), M45 -85 -> -148 (1,287), H1 -174 -> -212 (937). Without NFP/CPI/FOMC
+fills: -154 -> -339. 30 Nov - 11 Dec: 56 trades, 42.9% win, +36.8R before / +35.8R after (M30 +30.8, M45 -6.4, H1 +11.4).
+The $3 minimum stop refused 6,536 of 11,324 LIMITs (most type B zones before 2025: 0.033 % + $2 < $3 while gold was under $2,400);
+the 1R emergency stop closed 1,929 of the 4,195 trades.
+
+### Same V1 orders with the replica's exit rules (no emergency stop, no minimum stop, no rollover/weekend rules)
+| Year | trades | win % | net R before | net R after costs | avg win / avg loss R | BUY R before / after | SELL R before / after | max DD R after |
+|---|---|---|---|---|---|---|---|---|
+| 2020 | 1369 | 54.8% | +40.2 | -75.4 | +1.91 / -2.25 | -62.0 / -136.5 | +102.2 / +61.1 | 219.7 |
+| 2021 | 1393 | 52.0% | -85.5 | -158.5 | +1.70 / -1.97 | +19.2 / -41.9 | -104.7 / -116.6 | 244.1 |
+| 2022 | 1584 | 54.9% | -7.8 | -91.7 | +1.75 / -2.14 | +73.1 / +12.0 | -80.9 / -103.7 | 148.5 |
+| 2023 | 1374 | 49.9% | -250.0 | -345.0 | +1.65 / -2.00 | -47.7 / -124.3 | -202.4 / -220.7 | 372.1 |
+| 2024 | 1508 | 51.4% | +188.3 | +113.7 | +2.22 / -2.09 | +124.2 / +68.4 | +64.1 / +45.3 | 91.0 |
+| 2025 | 1581 | 47.4% | -94.9 | -234.7 | +3.08 / -2.89 | +423.7 / +318.7 | -518.7 / -553.4 | 452.2 |
+| 2026 | 1345 | 48.0% | +411.6 | +321.4 | +5.41 / -4.41 | +757.9 / +695.4 | -346.3 / -374.0 | 393.5 |
+| **All** | 10154 | 51.2% | **+201.9** | **-470.3** | +2.47 / -2.55 | +1288.5 / +791.9 | -1086.6 / -1262.2 | 1074.1 |
+
+By TF before -> after: M30 +67 -> -200, M45 +323 -> +65, H1 -189 -> -336.
+
+### The replica itself on the same timeframes (L1, gold M30+M45+H1)
+| Year | trades | win % | net R before | net R after costs | avg win / avg loss R | BUY R before / after | SELL R before / after | max DD R after |
+|---|---|---|---|---|---|---|---|---|
+| 2020 | 2036 | 54.3% | +106.0 | -32.0 | +2.04 / -2.31 | -149.8 / -253.0 | +255.8 / +221.0 | 295.4 |
+| 2021 | 2363 | 51.8% | -150.6 | -299.6 | +1.91 / -2.19 | -0.9 / -135.6 | -149.7 / -164.0 | 443.9 |
+| 2022 | 2627 | 53.7% | -18.3 | -133.0 | +1.75 / -2.04 | +68.3 / -29.5 | -86.6 / -103.5 | 321.2 |
+| 2023 | 2307 | 51.5% | -223.0 | -350.4 | +1.73 / -2.04 | +16.0 / -83.7 | -238.9 / -266.8 | 392.7 |
+| 2024 | 2190 | 50.3% | +162.6 | +52.4 | +2.17 / -2.05 | +130.7 / +40.1 | +31.9 / +12.4 | 174.5 |
+| 2025 | 2218 | 47.0% | +215.0 | +91.7 | +3.24 / -2.69 | +641.6 / +555.2 | -426.6 / -463.5 | 444.8 |
+| 2026 | 2044 | 47.6% | +1220.5 | +1100.2 | +6.34 / -4.61 | +1373.0 / +1290.3 | -152.5 / -190.1 | 398.0 |
+| **All** | 15785 | 51.0% | **+1312.1** | **+429.4** | +2.62 / -2.55 | +2078.8 / +1383.8 | -766.7 / -954.4 | 1246.7 |
+
+### Why V1 does not reach the replica's result
+1. **The replica's profit is 2026 and months-old LIMITs.** 2020-2025 together: +92R before, **-671R after costs**; 2026 alone +1,100R
+   after costs. 1,590 replica fills came more than 500 candles after the zone printed (LIMITs resting for months); they made
+   +785R after costs, +1,066R of it in 2026. All other replica fills: -356R after costs.
+2. **V1 cancels LIMITs the replica keeps.** V1 drops a LIMIT after 500 candles (the chart window) or when a candle closes beyond
+   the far edge; the replica never cancels. Same zones, 10,154 V1 fills vs 15,785 replica fills.
+3. **Flips.** The replica flips every zone whose fixed-TP baseline trade (its variant A) was stopped, filled or not under L1; V1 flips
+   only its own stopped trades: 1,374 flip trades vs 5,580.
+4. **Live safety rules.** The $3 minimum stop refuses 58 % of the LIMITs and the 1R emergency stop turns long candle-close losses
+   into -2R exits but also cuts trades that would have come back (win 51 % -> 40 %).
+5. Type A zones themselves are identical (unit test against the replica's prints).

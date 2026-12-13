@@ -361,3 +361,90 @@ def test_service_sends_a_type_b_limit_with_its_far_edge_stop(tmp_path):
     sent = connectors["XAUUSD"].sent
     assert len(sent) == 1
     assert abs(sent[0]["price"] - 99.55 * 1.00033) < 0.01 and abs(sent[0]["sl"] - 97.55) < 0.01 and sent[0]["tp"] == 0.0
+
+
+# ------------------------------------------------------------------ type A zones, close stop, LebPrime zones off, H1
+
+def test_type_a_zones_match_the_replica_prints():
+    """Type A LIMITs (time, side, near edge, far edge) equal the replica's prints (vss3match nsim._run, A settings)."""
+    import json
+    from pathlib import Path
+
+    from services.indicator_lab.lebprime_engine import VSS3_TYPE_A
+
+    ref = json.loads((Path(__file__).parent / "data" / "vss3_type_a_replica.json").read_text())
+    for name, sym, tf, walk in (("gold_m30", "XAUUSD", "M30", (4000, 5, 2000.0, 2.0, 1.5, "30min")), ("us30_h1", "US30", "H1", (3000, 9, 40000.0, 25.0, 15.0, "60min"))):
+        eng = LebPrimeEngine({**default_parameters("LEBPRIME"), **V1, "vss3_type_a_zones": True, "vss3_lebprime_zones": False}, symbol=sym, timeframe=tf)
+        eng.run(_walk(*walk))
+        got = sorted([z.limit_created_time, z.side, round(z.entry1, 6), round(z.entry2, 6)] for z in eng.zones()
+                     if z.zone_type == VSS3_TYPE_A and z.limit_created_time >= ref["_cutoff"][name])
+        assert len(got) == len(ref[name]) > 30
+        assert got == ref[name]
+        assert not [z for z in eng.zones() if z.zone_type not in (VSS3_TYPE_A, VSS3_FLIP, VSS3_TYPE_B)]   # LebPrime zones off
+
+
+def test_type_a_stop_is_beyond_the_far_edge():
+    from services.indicator_lab.lebprime_engine import VSS3_TYPE_A
+
+    eng = LebPrimeEngine({**default_parameters("LEBPRIME"), **V1, "vss3_type_a_zones": True}, symbol="XAUUSD", timeframe="M30")
+    eng.run(_walk(1500, 5, 2000.0, 2.0, 1.5, "30min"))
+    zones = [z for z in eng.zones() if z.zone_type == VSS3_TYPE_A]
+    assert zones
+    for z in zones:
+        assert abs(z.sl_price - (z.zone_bottom - 2.0 if z.side == "DEMAND" else z.zone_top + 2.0)) < 1e-9
+
+
+def _close_stop_engine(**extra) -> tuple[LebPrimeEngine, ZoneRecord]:
+    return _flip_engine(vss3_close_stop=True, **extra)
+
+
+def test_close_stop_ignores_a_wick_and_exits_at_the_close_beyond_the_stop():
+    eng, zone = _close_stop_engine()
+    assert eng.hard_stop_price(zone) == 97.0 - 3.0                       # 1R emergency broker stop beyond the SL
+    _feed(eng, [(101.0, 101.0, 99.9, 100.2),     # fill at 100
+                (99.9, 100.0, 96.5, 99.5),       # wick through the 97 stop, closes above: still open
+                (99.5, 99.6, 96.9, 97.6),        # closes above the stop
+                (97.6, 97.7, 96.6, 96.8),        # closes below, but less than half the body (97.6 -> 96.8) is below 97
+                (97.4, 97.5, 96.0, 96.2)])       # body 97.4 -> 96.2, two thirds below 97: exit at the close
+    assert zone.terminal_state == "SL_HIT" and zone.exit_price == 96.2
+
+
+def test_close_stop_emergency_stop_and_the_moved_trail_are_touch_stops():
+    eng, zone = _close_stop_engine()
+    _feed(eng, [(101.0, 101.0, 99.9, 100.2), (99.9, 100.0, 93.9, 99.0)])   # 94 emergency stop touched
+    assert zone.terminal_state == "SL_HIT" and zone.exit_price == 94.0
+    eng, zone = _close_stop_engine()
+    eng._atr = lambda length: 1.0
+    _feed(eng, [(101.0, 101.0, 99.9, 100.2), (100.2, 104.5, 100.1, 104.0)])  # +1R reached -> trail to 103.5
+    assert zone.metadata["trail_stop"] == 103.5 and zone.terminal_state is None
+    _feed(eng, [(104.0, 104.2, 103.4, 103.9)])                                  # touch of the moved stop
+    assert zone.terminal_state == "TRAIL_EXIT" and zone.exit_price == 103.5
+
+
+def test_close_stop_off_keeps_the_touch_stop():
+    eng, zone = _flip_engine()
+    assert eng.hard_stop_price(zone) is None
+    _feed(eng, [(101.0, 101.0, 99.9, 100.2), (99.9, 100.0, 96.5, 99.5)])
+    assert zone.terminal_state == "SL_HIT" and zone.exit_price == 97.0
+
+
+def test_h1_is_a_v1_timeframe():
+    from services.lebprime_live.service import LebPrimeLiveService as S
+    from services.lebprime_live.timeframes import normalize_lebprime_timeframe
+
+    assert normalize_lebprime_timeframe("H1") == "H1"
+    assert S._timeframe_minutes("H1") == 60 and S._timeframe_minutes("M45") == 45
+
+
+def test_profit_config_snippet_loads(tmp_path):
+    import json
+    from pathlib import Path
+
+    snippet = json.loads((Path(__file__).resolve().parents[1] / "deploy" / "lebprime_v3_4_0.vss3_gold.json").read_text())
+    block = snippet["lebprime_v3_4_0"]
+    assert block["symbols"] == ["XAUUSD"] and block["timeframes"] == ["M30", "M45", "H1"]
+    base = {"lebprime_v3_4_0": {**block, "enabled": False, "execution_mode": "DRY", "rollover_guard": {"enabled": False}}}
+    service = LebPrimeLiveService(base, tmp_path / "c.db", connector_factory=lambda mapping: None, risk_state={})
+    assert sorted(service.contexts) == ["XAUUSD-H1", "XAUUSD-M30", "XAUUSD-M45"]
+    p = service.contexts["XAUUSD-H1"].engine.parameters
+    assert p["vss3_type_a_zones"] and p["vss3_type_b_zones"] and p["vss3_flips"] and p["vss3_close_stop"] and not p["vss3_lebprime_zones"]

@@ -36,6 +36,17 @@ TRADER_ENTRIES = {"Close confirmation", "Sweep reclaim", "Rejection candle", "Br
 # VSS3 pieces (Live model, all off by default; see the "VSS3 pieces" parameters).
 VSS3_TYPE_B = "VSS3_TYPE_B"
 VSS3_FLIP = "VSS3_FLIP"
+VSS3_TYPE_A = "VSS3_TYPE_A"
+# VSS3 type A (the replica's default zone, vss3match nsim._run with the "A" settings): 4 momentum candles in a
+# row (body >= 0.5 x 20-candle average body), zone = the candle 5 back, clamped to 1 x ATR(20) around its middle,
+# overlapping same-side zones merged, LIMIT once the zone is 10 candles old and a candle prints 0.15 % beyond it.
+VSS3_TYPE_A_SPAN = 4
+VSS3_TYPE_A_MULT = 0.5
+VSS3_TYPE_A_BOFF = 5
+VSS3_TYPE_A_MAX_ATR = 1.0
+VSS3_TYPE_A_MIN_AGE_BARS = 10
+VSS3_TYPE_A_SPACING = 5
+VSS3_TYPE_A_CAP = 30
 VSS3_EXTRA_STATE = "VSS3_EXTRA"  # pine_state of extra zones: never on the LebPrime chart (no overlap / capacity slot)
 VSS3_TYPE_B_RUN = 4  # four same-direction candles; the zone is the first of them
 VSS3_FLIP_WATCH_MAX_BARS = 300000
@@ -846,6 +857,9 @@ class LebPrimeEngine(IndicatorEngine):
                         # a full side (30 live zones) or a width that fails at today's ATR is retried next candle.
                         remaining.append(pending)
                         continue
+                    if self._live_mode() and not bool(self.parameters.get("vss3_lebprime_zones", True)):
+                        self._set_candidate_outcome(diagnostic, "FILTERED", "lebprime_zones_off")
+                        continue
                     self._create_zone(demand, pending["top"], pending["bottom"], pending["source_index"], pending["id"], bar, True, atr, pending.get("avg_body"), pending.get("context"), candidate=pending.get("candidate"))
                 else:
                     self._set_candidate_outcome(diagnostic, "OVERLAP_REJECTED", "overlap_at_limit_creation")
@@ -1116,7 +1130,18 @@ class LebPrimeEngine(IndicatorEngine):
         risk = abs(fill - original)
         md = zone.metadata
         current = float(md.get("trail_stop", original))
-        if touched(current, True):
+        if self._vss3_close_stop() and (current - original) * (1 if demand else -1) <= 1e-12:
+            # VSS3 initial stop: until the trail has moved it, the SL acts only when a candle closes with at
+            # least half its body beyond it (exit at that close); the broker holds the wider emergency stop.
+            hard = self.hard_stop_price(zone)
+            if hard is not None and touched(hard, True):
+                exit_price = self._stop_exit_price(bar, demand, hard)
+                self._finish_live(zone, bar, "SL_HIT", exit_price, hard, "Emergency broker stop")
+                return
+            if self._stop_confirmed(bar, demand, original):
+                self._finish_live(zone, bar, "SL_HIT", bar.close, original, "Candle closed beyond SL")
+                return
+        elif touched(current, True):
             exit_price = self._stop_exit_price(bar, demand, current)
             moved = (current - original) * (1 if demand else -1) > 1e-12
             gain = (exit_price - fill) if demand else (fill - exit_price)
@@ -1295,6 +1320,10 @@ class LebPrimeEngine(IndicatorEngine):
             return hit and int(md.get("bars_since_test", 0)) >= 2
         return (bar.close > entry1) if demand else (bar.close < entry1)
 
+    def _vss3_close_stop(self) -> bool:
+        """VSS3 initial stop with the Trail exit: the first stop acts at candle close (Pine rule), the trail is a broker stop."""
+        return self._trail_exit() and bool(self.parameters.get("vss3_close_stop", False))
+
     def _close_stop_mode(self) -> bool:
         if self._trail_exit():
             return False  # the trail exit always uses a touch-triggered broker SL at the zone SL
@@ -1307,7 +1336,7 @@ class LebPrimeEngine(IndicatorEngine):
         candle close. None when the SL itself is the broker stop (touch rule) or the stop is disabled.
         """
         beyond = float(self.parameters.get("hard_stop_beyond_r", 1.0) or 0.0)
-        if not self._close_stop_mode() or beyond <= 0.0 or zone.sl_price is None:
+        if not (self._close_stop_mode() or self._vss3_close_stop()) or beyond <= 0.0 or zone.sl_price is None:
             return None
         entry1 = float(zone.entry1 if zone.entry1 is not None else zone.entry_price)
         stop = float(zone.sl_price)
@@ -1666,6 +1695,138 @@ class LebPrimeEngine(IndicatorEngine):
         while (zone_id if n == 1 else f"{zone_id}{n}") in taken:
             n += 1
         return zone_id if n == 1 else f"{zone_id}{n}"
+
+    @staticmethod
+    def _epoch_seconds(timestamp: str) -> int:
+        from datetime import datetime, timezone
+
+        value = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return int(value.timestamp())
+
+    @staticmethod
+    def _vss3_merge_type_a(zones: list[list], now: int, a: float) -> list[list]:
+        """The replica's merge pass (nsim._run "combine"), same result, without restarting the scan from the top.
+
+        The replica repeatedly takes the first overlapping pair in (i, j) order, disables both, appends their
+        union (clamped to 1 x ATR around its middle) and starts again from the top. Pairs of zones that existed
+        before a merge keep their (non-)overlap, so after merging at position p only the new zone can pair with a
+        zone before p (and it is the last index, so it is that zone's first partner); from p on the scan goes on."""
+        tol = a / 100.0
+        cap = a * VSS3_TYPE_A_MAX_ATR
+
+        def overlap(za: list, zb: list) -> bool:
+            xa = za[3] if za[3] >= 0 else now
+            xb = zb[3] if zb[3] >= 0 else now
+            return min(xa, xb) - max(za[2], zb[2]) > 0 and min(za[0], zb[0]) + tol - (max(za[1], zb[1]) - tol) > 0
+
+        def merge(za: list, zb: list) -> None:
+            za[5] = zb[5] = True
+            top, bottom = max(za[0], zb[0]), min(za[1], zb[1])
+            width = top - bottom
+            if width > cap:
+                d = width - cap
+                top -= d / 2.0
+                bottom += d / 2.0
+            kill = max(za[3], zb[3])
+            zones.append([top, bottom, min(za[2], zb[2]), kill if kill > 0 else -1, za[4], False])
+
+        p = 0
+        while p < len(zones) and len(zones) < 399:
+            za = zones[p]
+            partner = None
+            if not za[5]:
+                for zb in zones:
+                    if zb is not za and not zb[5] and zb[4] == za[4] and overlap(za, zb):
+                        partner = zb
+                        break
+            if partner is None:
+                p += 1
+                continue
+            merge(za, partner)
+            # Only the new (last) zone can pair with a zone before p; the first such zone merges with it next.
+            while len(zones) < 399:
+                new = zones[-1]
+                hit = next((x for x in range(p) if not zones[x][5] and zones[x][4] == new[4] and overlap(zones[x], new)), None)
+                if hit is None:
+                    break
+                merge(zones[hit], new)
+                p = hit
+            p += 1
+        return zones
+
+    def _vss3_detect_type_a(self, bar: Candle) -> None:
+        """VSS3 type A zone: a port of the replica's default zone (vss3match nsim._run, "A" settings) run on each
+        closed candle. Raw zones (30 per side, newest first) are found when the last 4 candles are all momentum
+        candles of one direction (body >= 0.5 x SMA(20) body), at most once per 5 candles per side: the zone is
+        the candle 5 back, clamped to 1 x ATR(20) around its middle. A body below a buy zone's bottom (above a
+        sell zone's top) kills it. Each candle the live zones are re-merged (same side, overlapping in time and
+        price within ATR/100). A zone at least 10 candles old prints once: a candle wholly beyond it that closes
+        at least ``vss3_type_a_min_dist_pct`` % away -> LIMIT at the near edge, stop beyond the far edge + buffer."""
+        if not self._live_mode() or not bool(self.parameters.get("vss3_type_a_zones", False)):
+            return
+        st = self.__dict__.setdefault("_vss3_a", None)
+        if st is None:
+            from collections import deque
+
+            st = self._vss3_a = {"D": [], "S": [], "lastD": -10**9, "lastS": -10**9, "seenD": deque(maxlen=400), "seenS": deque(maxlen=400)}
+        a = self._atr(20)
+        ab = self._sma_body(20)
+        if a is None or ab is None or len(self._bars) <= VSS3_TYPE_A_BOFF:
+            return
+        try:
+            now_t = self._epoch_seconds(bar.timestamp)
+        except ValueError:
+            return
+        i = bar.index
+        bull = bear = 0
+        for item in self._bars[-VSS3_TYPE_A_SPAN:]:
+            if abs(item.close - item.open) >= ab * VSS3_TYPE_A_MULT:
+                if item.close > item.open:
+                    bull += 1
+                else:
+                    bear += 1
+        source = self._bars[-1 - VSS3_TYPE_A_BOFF]
+        for side, count in (("D", bull), ("S", bear)):
+            if count >= VSS3_TYPE_A_SPAN and i - st["last" + side] > VSS3_TYPE_A_SPACING:
+                st["last" + side] = i
+                top, bottom = source.high, source.low
+                width = top - bottom
+                if width > a * VSS3_TYPE_A_MAX_ATR:
+                    d = width - a * VSS3_TYPE_A_MAX_ATR
+                    top -= d / 2.0
+                    bottom += d / 2.0
+                st[side].insert(0, [top, bottom, self._epoch_seconds(source.timestamp), -1])
+                del st[side][VSS3_TYPE_A_CAP:]
+        for z in st["D"]:
+            if z[3] < 0 and min(bar.open, bar.close) < z[1]:
+                z[3] = now_t
+        for z in st["S"]:
+            if z[3] < 0 and max(bar.open, bar.close) > z[0]:
+                z[3] = now_t
+        # [top, bottom, start, kill, type (0 buy / 1 sell), disabled]
+        zones = [[z[0], z[1], z[2], z[3], 0, False] for z in st["D"]] + [[z[0], z[1], z[2], z[3], 1, False] for z in st["S"]]
+        zones = self._vss3_merge_type_a(zones, now_t + 1, a)
+        tf_minutes = self._timeframe_minutes() or 1
+        min_age = VSS3_TYPE_A_MIN_AGE_BARS * 60 * tf_minutes
+        dist = float(self.parameters.get("vss3_type_a_min_dist_pct", 0.15))
+        for top, bottom, start, kill, typ, disabled in zones:
+            if disabled or kill >= 0 or now_t - start < min_age or not bar.close:
+                continue
+            seen = st["seenS"] if typ else st["seenD"]
+            if start in seen:
+                continue
+            if typ:
+                printed = bar.high < bottom and bar.close < bottom and abs(bar.close - bottom) / bar.close * 100.0 >= dist
+            else:
+                printed = bar.low > top and bar.close > top and abs(bar.close - top) / bar.close * 100.0 >= dist
+            if not printed:
+                continue
+            seen.append(start)
+            demand = typ == 0
+            self._vss3_extra_zone(demand, top, bottom, bar, zone_type=VSS3_TYPE_A, zone_id=self._vss3_extra_id(demand, bar, "VA"),
+                                  source=bar, entry=top if demand else bottom, atr=a, metadata={"vss3_piece": "type_a", "vss3_zone_start": start})
 
     def _vss3_detect_type_b(self, bar: Candle) -> None:
         """VSS3 type B zone (the replica's "first of 4"): the last four candles all close the same way and the
@@ -2130,5 +2291,6 @@ class LebPrimeEngine(IndicatorEngine):
         self._prev_bear_qual = bear_qual
         self._process_pending(bar, atr)
         if can_detect:
+            self._vss3_detect_type_a(bar)
             self._vss3_detect_type_b(bar)
         self._manage_zones(bar)

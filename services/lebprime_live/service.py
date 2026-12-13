@@ -1697,7 +1697,9 @@ class LebPrimeLiveService:
     @staticmethod
     def _timeframe_minutes(timeframe: str) -> int:
         text = str(timeframe or "").upper()
-        return max(1, int(text[1:])) if text.startswith("M") and text[1:].isdigit() else 1
+        if text[1:].isdigit() and text[:1] in ("M", "H"):
+            return max(1, int(text[1:])) * (60 if text.startswith("H") else 1)
+        return 1
 
     def _orphan_trail_stop(self, context: LiveContext, side: str, fill: float, original_sl: float, fill_time: pd.Timestamp) -> tuple[float | None, dict[str, Any]]:
         """The protective stop the Trail exit would hold now, from closed candles since the fill only.
