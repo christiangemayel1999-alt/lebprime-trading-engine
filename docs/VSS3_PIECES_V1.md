@@ -228,12 +228,26 @@ By TF before -> after: M30 +67 -> -200, M45 +323 -> +65, H1 -189 -> -336.
 | 2026 | 2044 | 47.6% | +1220.5 | +1100.2 | +6.34 / -4.61 | +1373.0 / +1290.3 | -152.5 / -190.1 | 398.0 |
 | **All** | 15785 | 51.0% | **+1312.1** | **+429.4** | +2.62 / -2.55 | +2078.8 / +1383.8 | -766.7 / -954.4 | 1246.7 |
 
+### Diagnostic: V1 orders kept until filled, like the replica (`zone_window_bars` 100000, replica exit rules)
+Not a proposed setting: it measures how much of the gap is the 500-candle window.
+
+| Year | 2020 | 2021 | 2022 | 2023 | 2024 | 2025 | 2026 | **All** |
+|---|---|---|---|---|---|---|---|---|
+| trades | 1437 | 1603 | 1766 | 1590 | 1586 | 1659 | 1505 | 11146 |
+| win % | 55.0% | 51.6% | 54.5% | 50.9% | 50.5% | 47.3% | 48.4% | 51.2% |
+| net R before | +66.2 | -50.9 | -65.8 | -229.1 | +103.1 | -123.8 | +1139.5 | **+839.4** |
+| net R after costs | -60.6 | -173.9 | -162.7 | -347.3 | +26.5 | -266.1 | +1019.0 | **+34.9** |
+
+All years: avg win +2.62R / avg loss -2.59R; buys +2,035 / +1,415R, sells -1,196 / -1,380R (before / after); max DD 1,316R after
+costs. By TF after costs: M30 -160, M45 +221, H1 -26. 2020-2025 after costs: -984R.
+
 ### Why V1 does not reach the replica's result
 1. **The replica's profit is 2026 and months-old LIMITs.** 2020-2025 together: +92R before, **-671R after costs**; 2026 alone +1,100R
    after costs. 1,590 replica fills came more than 500 candles after the zone printed (LIMITs resting for months); they made
    +785R after costs, +1,066R of it in 2026. All other replica fills: -356R after costs.
 2. **V1 cancels LIMITs the replica keeps.** V1 drops a LIMIT after 500 candles (the chart window) or when a candle closes beyond
-   the far edge; the replica never cancels. Same zones, 10,154 V1 fills vs 15,785 replica fills.
+   the far edge; the replica never cancels. Same zones, 10,154 V1 fills vs 15,785 replica fills. Keeping V1's LIMITs past the
+   window (diagnostic above) moves V1 from -470R to +35R after costs, and all of that is 2026 (+1,019R; 2020-25 -984R).
 3. **Flips.** The replica flips every zone whose fixed-TP baseline trade (its variant A) was stopped, filled or not under L1; V1 flips
    only its own stopped trades: 1,374 flip trades vs 5,580.
 4. **Live safety rules.** The $3 minimum stop refuses 58 % of the LIMITs and the 1R emergency stop turns long candle-close losses
