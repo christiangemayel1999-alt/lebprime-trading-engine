@@ -860,6 +860,9 @@ class LebPrimeEngine(IndicatorEngine):
                     if self._live_mode() and not bool(self.parameters.get("vss3_lebprime_zones", True)):
                         self._set_candidate_outcome(diagnostic, "FILTERED", "lebprime_zones_off")
                         continue
+                    if not self._vss3_trend_ok(demand):
+                        self._set_candidate_outcome(diagnostic, "FILTERED", "vss3_trend_filter")
+                        continue
                     self._create_zone(demand, pending["top"], pending["bottom"], pending["source_index"], pending["id"], bar, True, atr, pending.get("avg_body"), pending.get("context"), candidate=pending.get("candidate"))
                 else:
                     self._set_candidate_outcome(diagnostic, "OVERLAP_REJECTED", "overlap_at_limit_creation")
@@ -1615,9 +1618,12 @@ class LebPrimeEngine(IndicatorEngine):
         return True
 
     def _vss3_extra_zone(self, demand: bool, top: float, bottom: float, bar: Candle, *, zone_type: str, zone_id: str,
-                         source: Candle, entry: float, atr: float | None, metadata: dict) -> ZoneRecord:
-        """Create and arm an extra VSS3 zone (type B or flip): LIMIT at ``entry``, stop beyond the far edge
-        plus the VSS3 buffer, managed by the normal Live-model trade rules from the next candle."""
+                         source: Candle, entry: float, atr: float | None, metadata: dict) -> ZoneRecord | None:
+        """Create and arm an extra VSS3 zone (type A, type B or flip): LIMIT at ``entry``, stop beyond the far edge
+        plus the VSS3 buffer, managed by the normal Live-model trade rules from the next candle.
+        None (no zone) when the H4 trend filter blocks that side."""
+        if not self._vss3_trend_ok(demand):
+            return None
         buffer = self._vss3_buffer()
         stop = bottom - buffer if demand else top + buffer
         risk = abs(entry - stop)
@@ -1755,6 +1761,50 @@ class LebPrimeEngine(IndicatorEngine):
                 p = hit
             p += 1
         return zones
+
+    def _vss3_trend_ok(self, demand: bool) -> bool:
+        """H4 trend filter (``vss3_trend_filter``, Live model): buys only while the H4 EMA50 is above the H4 EMA200,
+        sells only while it is below. H4 candles are built from this timeframe's closed candles (UTC 00/04/08/...
+        by candle open time); an H4 candle counts only once the candle that ends it has closed, so no look-ahead.
+        Until 200 H4 closes exist nothing is allowed."""
+        if not self._live_mode() or not bool(self.parameters.get("vss3_trend_filter", False)):
+            return True
+        st = self.__dict__.get("_vss3_h4")
+        if st is None:
+            st = self._vss3_h4 = {"next": 0, "bucket": None, "close": None, "n": 0, "fast": None, "slow": None, "sum_f": 0.0, "sum_s": 0.0, "closes": []}
+        tf_seconds = (self._timeframe_minutes() or 1) * 60
+        while st["next"] < len(self._bars):
+            item = self._bars[st["next"]]
+            st["next"] += 1
+            try:
+                t = self._epoch_seconds(item.timestamp)
+            except ValueError:
+                continue
+            bucket = t // 14400
+            if st["bucket"] is not None and bucket != st["bucket"] and st["close"] is not None:
+                self._vss3_h4_close(st, st["close"])          # previous H4 candle ended without a candle reaching its end
+            st["bucket"] = bucket
+            st["close"] = item.close
+            if t + tf_seconds >= (bucket + 1) * 14400:
+                self._vss3_h4_close(st, item.close)          # this closed candle ends the H4 candle
+                st["close"] = None
+                st["bucket"] = None
+        if st["fast"] is None or st["slow"] is None:
+            return False
+        return st["fast"] > st["slow"] if demand else st["fast"] < st["slow"]
+
+    @staticmethod
+    def _vss3_h4_close(st: dict, close: float) -> None:
+        """One closed H4 candle into EMA50 / EMA200 (each seeded with the SMA of its first N closes)."""
+        st["n"] += 1
+        for key, total, length in (("fast", "sum_f", 50), ("slow", "sum_s", 200)):
+            if st[key] is None:
+                st[total] += close
+                if st["n"] >= length:
+                    st[key] = st[total] / length
+            else:
+                alpha = 2.0 / (length + 1)
+                st[key] = st[key] + alpha * (close - st[key])
 
     def _vss3_detect_type_a(self, bar: Candle) -> None:
         """VSS3 type A zone: a port of the replica's default zone (vss3match nsim._run, "A" settings) run on each

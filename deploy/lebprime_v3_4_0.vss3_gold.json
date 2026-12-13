@@ -1,5 +1,5 @@
 {
-  "_comment": "VSS3 gold config for V1 (PR #26): the closest V1 can get to the VSS3 replica variant that was positive after costs (L1: VSS3 type A + type B zones + flips, far-edge SL + $2, candle-close initial SL, V1 trail from +1R at 1 x ATR14, no TP). Gold only, M30/M45/H1; the other 5 symbols are listed under _symbols_off (not deleted). The candle-close SL is backed by an emergency broker stop 1R beyond it. V1 has no news blackout. Merge into the live config (storage/config.json -> lebprime_v3_4_0) only after PR #26 is merged, with Christian's OK; V1 stays paused until he resumes it. Replay results: docs/VSS3_PIECES_V1.md.",
+  "_comment": "VSS3 gold config for V1 (PR #26): the closest V1 can get to the VSS3 replica variant that was positive after costs (L1: VSS3 type A + type B zones + flips, far-edge SL + $2, candle-close initial SL, V1 trail from +1R at 1 x ATR14, no TP). Gold only, M30/M45/H1; the other 5 symbols are listed under _symbols_off (not deleted). The candle-close SL is backed by an emergency broker stop 1R beyond it. V1 has no news blackout. vss3_trend_filter: buys only when H4 EMA50 > EMA200, sells only when below (Christian 13 Dec 21:01). Merge into the live config (storage/config.json -> lebprime_v3_4_0) only after PR #26 is merged, with Christian's OK; V1 stays paused until he resumes it. Replay results: docs/VSS3_PIECES_V1.md.",
   "lebprime_v3_4_0": {
     "symbols": [
       "XAUUSD"
@@ -45,7 +45,8 @@
       "vss3_width_clamp_atr": 1.0,
       "vss3_min_zone_age_bars": 10,
       "vss3_close_stop": true,
-      "hard_stop_beyond_r": 1.0
+      "hard_stop_beyond_r": 1.0,
+      "vss3_trend_filter": true
     }
   }
 }

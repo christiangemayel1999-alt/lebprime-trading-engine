@@ -448,3 +448,45 @@ def test_profit_config_snippet_loads(tmp_path):
     assert sorted(service.contexts) == ["XAUUSD-H1", "XAUUSD-M30", "XAUUSD-M45"]
     p = service.contexts["XAUUSD-H1"].engine.parameters
     assert p["vss3_type_a_zones"] and p["vss3_type_b_zones"] and p["vss3_flips"] and p["vss3_close_stop"] and not p["vss3_lebprime_zones"]
+    assert p["vss3_trend_filter"]
+
+
+def _trend_engine(prices: list[float], tf: str = "H1", minutes: int = 60, **extra) -> LebPrimeEngine:
+    eng = _engine("XAUUSD", vss3_trend_filter=True, **extra)
+    eng.timeframe = tf
+    t0 = pd.Timestamp("2025-01-01T00:00:00+00:00")
+    eng._bars = [Candle(i, (t0 + pd.Timedelta(minutes=minutes * i)).isoformat(), p, p + 0.5, p - 0.5, p) for i, p in enumerate(prices)]
+    return eng
+
+
+def test_trend_filter_buys_only_above_and_sells_only_below_the_h4_ema200():
+    up = _trend_engine([1000.0 + i for i in range(900)])            # 225 H4 candles, rising
+    assert up._vss3_trend_ok(True) and not up._vss3_trend_ok(False)
+    down = _trend_engine([3000.0 - i for i in range(900)])
+    assert down._vss3_trend_ok(False) and not down._vss3_trend_ok(True)
+    short = _trend_engine([1000.0 + i for i in range(700)])         # 175 H4 candles: EMA200 not ready -> nothing allowed
+    assert not short._vss3_trend_ok(True) and not short._vss3_trend_ok(False)
+    off = _engine("XAUUSD")
+    assert off._vss3_trend_ok(True) and off._vss3_trend_ok(False)
+
+
+def test_trend_filter_uses_closed_h4_candles_only():
+    eng = _trend_engine([1000.0 + i for i in range(800)])           # exactly 200 H4 candles
+    assert eng._vss3_trend_ok(True)
+    assert eng._vss3_h4["n"] == 200
+    t0 = pd.Timestamp("2025-01-01T00:00:00+00:00")
+    for i in range(800, 803):                                        # 3 of the 4 H1 candles of the next H4: not closed yet
+        eng._bars.append(Candle(i, (t0 + pd.Timedelta(hours=i)).isoformat(), 0.0, 1.0, 0.0, 0.5))
+        eng._vss3_trend_ok(True)
+        assert eng._vss3_h4["n"] == 200
+    eng._bars.append(Candle(803, (t0 + pd.Timedelta(hours=803)).isoformat(), 0.0, 1.0, 0.0, 0.5))
+    eng._vss3_trend_ok(True)
+    assert eng._vss3_h4["n"] == 201
+
+
+def test_trend_filter_blocks_the_counter_trend_vss3_order():
+    eng = _trend_engine([1000.0 + i for i in range(900)])
+    bar = eng._bars[-1]
+    assert eng._vss3_extra_zone(False, 1900.0, 1899.0, bar, zone_type=VSS3_TYPE_B, zone_id="x-sell", source=bar, entry=1899.0, atr=1.0, metadata={}) is None
+    z = eng._vss3_extra_zone(True, 1890.0, 1889.0, bar, zone_type=VSS3_TYPE_B, zone_id="x-buy", source=bar, entry=1890.0, atr=1.0, metadata={})
+    assert z is not None and z.side == "DEMAND"

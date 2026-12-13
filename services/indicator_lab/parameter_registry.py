@@ -101,6 +101,7 @@ LEBPRIME_PARAMETERS: list[dict[str, Any]] = [
     {"name": "vss3_type_a_min_dist_pct", "pine_name": "", "label": "VSS3 type A: LIMIT only when a candle closes at least x % beyond the zone", "type": "float", "default": 0.15, "min": 0.0, "max": 5.0, "step": 0.01, "group": "VSS3 pieces"},
     {"name": "vss3_close_stop", "pine_name": "", "label": "VSS3 initial stop with the Trail exit: candle close beyond the SL (half the body), emergency broker stop hard_stop_beyond_r further", "type": "bool", "default": False, "group": "VSS3 pieces"},
     {"name": "vss3_lebprime_zones", "pine_name": "", "label": "Trade the LebPrime zones (off = only the VSS3 zones trade)", "type": "bool", "default": True, "group": "VSS3 pieces"},
+    {"name": "vss3_trend_filter", "pine_name": "", "label": "H4 trend filter: buys only when H4 EMA50 > EMA200, sells only when below (closed H4 candles)", "type": "bool", "default": False, "group": "VSS3 pieces"},
     {"name": "vss3_gold_buffer", "pine_name": "", "label": "VSS3 stop buffer XAUUSD", "type": "float", "default": 2.0, "min": 0.0, "max": None, "step": 0.1, "group": "VSS3 pieces"},
     {"name": "vss3_silver_buffer", "pine_name": "", "label": "VSS3 stop buffer XAGUSD", "type": "float", "default": 0.048, "min": 0.0, "max": None, "step": 0.001, "group": "VSS3 pieces"},
     {"name": "vss3_us30_buffer", "pine_name": "", "label": "VSS3 stop buffer US30", "type": "float", "default": 20.0, "min": 0.0, "max": None, "step": 1.0, "group": "VSS3 pieces"},
