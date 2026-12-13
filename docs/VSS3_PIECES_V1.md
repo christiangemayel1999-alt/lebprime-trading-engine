@@ -253,3 +253,27 @@ costs. By TF after costs: M30 -160, M45 +221, H1 -26. 2020-2025 after costs: -98
 4. **Live safety rules.** The $3 minimum stop refuses 58 % of the LIMITs and the 1R emergency stop turns long candle-close losses
    into -2R exits but also cuts trades that would have come back (win 51 % -> 40 %).
 5. Type A zones themselves are identical (unit test against the replica's prints).
+
+## H4 trend filter (Christian 13 Dec 21:01: "It can make the buy in uptrend")
+`vss3_trend_filter` (engine default off, **on** in `deploy/lebprime_v3_4_0.vss3_gold.json`): a VSS3 LIMIT (type A, type B, flip) or
+LebPrime LIMIT is placed only with the H4 trend: buys while H4 EMA50 > EMA200, sells while below. H4 candles are built inside the
+engine from the timeframe's closed candles (UTC 00/04/08/..., by candle open time; on M45 a candle that crosses an H4 boundary
+counts in the H4 where it opened) and an H4 candle counts only after the candle that ends it has closed. Nothing is placed until
+200 H4 closes exist (`bars_to_fetch` 5000 covers it on M30/M45/H1). Flips are counter to the stopped zone, so with the filter
+almost none pass.
+
+Replay (same method, gold config as V1 trades it, + filter), 2020-26:
+
+| Year | trades | win % | net R before | net R after costs | avg win / loss R | BUY n / R after | SELL n / R after | max DD R after |
+|---|---|---|---|---|---|---|---|---|
+| 2020 | 129 | 48.1% | -12.3 | -16.9 | +1.19 / -1.28 | 97 / -10.8 | 32 / -6.1 | 28.6 |
+| 2021 | 127 | 53.5% | -9.4 | -14.1 | +1.23 / -1.58 | 49 / +15.3 | 78 / -29.4 | 37.3 |
+| 2022 | 158 | 60.8% | +30.8 | +25.6 | +1.18 / -1.34 | 77 / -0.6 | 81 / +26.2 | 14.4 |
+| 2023 | 123 | 39.8% | -47.2 | -51.4 | +1.19 / -1.43 | 77 / -14.1 | 46 / -37.3 | 60.8 |
+| 2024 | 145 | 51.0% | -18.0 | -23.4 | +1.08 / -1.38 | 119 / -13.4 | 26 / -9.9 | 24.1 |
+| 2025 | 624 | 38.9% | +166.1 | +97.4 | +3.39 / -1.73 | 585 / +121.0 | 39 / -23.6 | 81.8 |
+| 2026 | 707 | 28.3% | -165.8 | -212.3 | +3.90 / -1.87 | 236 / -54.8 | 471 / -157.5 | 259.6 |
+| **All** | 2013 | 39.3% | **-55.8** | **-195.2** | +2.54 / -1.70 | 1240 / +42.5 | 773 / -237.7 | 259.6 |
+
+By TF after costs: M30 -39.9, M45 -26.2, H1 -129.1. Without NFP/CPI/FOMC fills: -139.8. 30 Nov - 11 Dec: 34 trades (all sells:
+the H4 trend was down), 35.3% win, -10.9R after costs.
