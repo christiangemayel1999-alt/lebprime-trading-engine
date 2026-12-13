@@ -33,6 +33,13 @@ def is_forex_symbol(ticker: str) -> bool:
 
 TRADER_ENTRIES = {"Close confirmation", "Sweep reclaim", "Rejection candle", "Break of structure"}
 
+# VSS3 pieces (Live model, all off by default; see the "VSS3 pieces" parameters).
+VSS3_TYPE_B = "VSS3_TYPE_B"
+VSS3_FLIP = "VSS3_FLIP"
+VSS3_EXTRA_STATE = "VSS3_EXTRA"  # pine_state of extra zones: never on the LebPrime chart (no overlap / capacity slot)
+VSS3_TYPE_B_RUN = 4  # four same-direction candles; the zone is the first of them
+VSS3_FLIP_WATCH_MAX_BARS = 300000
+
 
 class LebPrimeEngine(IndicatorEngine):
     """Candle-by-candle implementation of LebPrime Boundary 9 zone lifecycle."""
@@ -61,6 +68,8 @@ class LebPrimeEngine(IndicatorEngine):
         self._pool_source: list[ZoneRecord] | None = None
         self._pool_len = 0
         self._scan_from_index: int | None = None
+        # VSS3 flips: zones whose trade was stopped at its first stop, waiting for a candle to close beyond them.
+        self._vss3_flip_watch: list[dict] = []
 
     def _zone_id(self, demand: bool, bar: Candle) -> str:
         day = bar.timestamp[5:10].replace("-", "")
@@ -207,6 +216,8 @@ class LebPrimeEngine(IndicatorEngine):
 
     def _zone_on_chart(self, zone: ZoneRecord) -> bool:
         """Is this zone still live on the TradingView chart (blocks overlaps, uses a capacity slot)?"""
+        if zone.metadata.get("vss3_extra"):
+            return False  # VSS3 type B / flip zones are extra orders, never part of the LebPrime chart
         if self._tv_parity():
             return zone.metadata.get("pine_state") is None
         return zone.terminal_state is None
@@ -258,6 +269,27 @@ class LebPrimeEngine(IndicatorEngine):
             return float(self.parameters["forex_jpy_buffer"] if "JPY" in ticker else self.parameters["forex_buffer"])
         return float(self.parameters["fallback_buffer"])
 
+    def _vss3_buffer(self) -> float:
+        """VSS3 stop buffer beyond the zone's far edge (gold $2, US30 / NAS 20 points; silver, WTI and EURUSD
+        scaled from gold's $2 by their typical ATR). Other symbols use the normal LebPrime buffer."""
+        ticker = self.symbol.upper()
+        if "XAU" in ticker or "GOLD" in ticker:
+            return float(self.parameters.get("vss3_gold_buffer", 2.0))
+        if "XAG" in ticker or "SILVER" in ticker:
+            return float(self.parameters.get("vss3_silver_buffer", 0.048))
+        if "US30" in ticker or "DJI" in ticker:
+            return float(self.parameters.get("vss3_us30_buffer", 20.0))
+        if "NAS" in ticker or "USTEC" in ticker or "US100" in ticker:
+            return float(self.parameters.get("vss3_nas_buffer", 20.0))
+        if "WTI" in ticker or "USOIL" in ticker:
+            return float(self.parameters.get("vss3_wti_buffer", 0.14))
+        if is_forex_symbol(ticker) and "JPY" not in ticker:
+            return float(self.parameters.get("vss3_forex_buffer", 0.00045))
+        return self._buffer()
+
+    def _vss3_far_edge_sl(self) -> bool:
+        return self._live_mode() and bool(self.parameters.get("vss3_far_edge_sl", False))
+
     def _first_swing_low_after_zone(self, source_bar_index: int, fallback: float) -> tuple[float, int | None, str | None]:
         for bar_index, timestamp, value in self._swing_lows:
             if bar_index > source_bar_index and bar_index - source_bar_index <= MAX_AFTER_ZONE_SWING_BARS:
@@ -271,6 +303,11 @@ class LebPrimeEngine(IndicatorEngine):
         return fallback, None, None
 
     def _structural_stop(self, demand: bool, top: float, bottom: float, source_bar_index: int) -> tuple[float, dict]:
+        if self._vss3_far_edge_sl():
+            # VSS3: stop just beyond the zone's far edge plus the VSS3 buffer (no swing search).
+            buffer = self._vss3_buffer()
+            stop = bottom - buffer if demand else top + buffer
+            return stop, {"structural_swing_price": None, "structural_swing_bar_index": None, "structural_swing_time": None, "structural_swing_kind": "VSS3_FAR_EDGE"}
         buffer = self._buffer()
         base = getattr(self, "_ctx_base", (None, None))
         if self._live_mode() and str(self.parameters.get("sl_mode", "Structural swing")) == "Full base extreme" and base[0] is not None:
@@ -304,6 +341,38 @@ class LebPrimeEngine(IndicatorEngine):
         tp1 = entry + risk * tp1_r if demand else entry - risk * tp1_r
         tp2 = entry + risk * tp2_r if demand else entry - risk * tp2_r
         return entry, stop, tp1, tp2, swing
+
+    def _vss3_order_bounds(self, top: float, bottom: float, context: dict | None) -> tuple[float, float]:
+        """VSS3 width clamp: the zone used for the order is no wider than x ATR(20) of the candidate candle,
+        shrunk equally from both sides. The chart zone (lifecycle, overlap) keeps its own bounds."""
+        mult = float(self.parameters.get("vss3_width_clamp_atr", 0.0) or 0.0)
+        atr = (context or {}).get("vss3_atr20")
+        if not self._live_mode() or mult <= 0.0 or not atr:
+            return top, bottom
+        max_width = mult * float(atr)
+        width = top - bottom
+        if width > max_width:
+            excess = width - max_width
+            return top - excess / 2.0, bottom + excess / 2.0
+        return top, bottom
+
+    def _order_levels(self, demand: bool, top: float, bottom: float, source_bar_index: int, context: dict | None) -> tuple[float, float, float, float, dict, float, float]:
+        """Entry, stop, TP1, TP2, swing info and the order zone (top, bottom) of a LebPrime zone.
+
+        Without the VSS3 clamp this is exactly ``_entry_stop_target``. With it, the entry sits at the clamped near
+        edge; the stop comes from the clamped zone only when the VSS3 far-edge stop is on (as in the VSS3 study)."""
+        otop, obot = self._vss3_order_bounds(top, bottom, context)
+        if (otop, obot) == (top, bottom):
+            entry, stop, tp1, tp2, swing = self._entry_stop_target(demand, top, bottom, source_bar_index)
+            return entry, stop, tp1, tp2, swing, top, bottom
+        stop_top, stop_bottom = (otop, obot) if self._vss3_far_edge_sl() else (top, bottom)
+        stop, swing = self._structural_stop(demand, stop_top, stop_bottom, source_bar_index)
+        entry = otop if demand else obot
+        risk = abs(entry - stop)
+        tp1_r, tp2_r = self._tp_multiples()
+        tp1 = entry + risk * tp1_r if demand else entry - risk * tp1_r
+        tp2 = entry + risk * tp2_r if demand else entry - risk * tp2_r
+        return entry, stop, tp1, tp2, swing, otop, obot
 
     @staticmethod
     def _body_breaks_zone(bar: Candle, demand: bool, top: float, bottom: float) -> bool:
@@ -579,9 +648,9 @@ class LebPrimeEngine(IndicatorEngine):
             return False
         source = self._bars[source_index]
         self._ctx_base = (context.get("base_high"), context.get("base_low"))
-        entry, stop, tp1, tp2, swing = self._entry_stop_target(demand, top, bottom, source.index)
+        entry, stop, tp1, tp2, swing, order_top, order_bottom = self._order_levels(demand, top, bottom, source.index, context)
         candidate = candidate or bar
-        buffer = self._buffer()
+        buffer = self._vss3_buffer() if self._vss3_far_edge_sl() else self._buffer()
         risk = abs(entry - stop)
         metadata = {
             "pine_refinement": self.parameters["zone_refinement"],
@@ -673,7 +742,7 @@ class LebPrimeEngine(IndicatorEngine):
             bars_source_to_candidate=candidate.index - source.index,
             bars_candidate_to_created=bar.index - candidate.index,
             entry1=entry,
-            entry2=bottom if demand else top,
+            entry2=order_bottom if demand else order_top,
             entry_price=entry,
             sl_price=stop,
             structural_swing_bar_index=swing.get("structural_swing_bar_index"),
@@ -705,6 +774,9 @@ class LebPrimeEngine(IndicatorEngine):
         self._zones.append(zone)
         self._open_zones.append(zone)
         self._pool_len = len(self._zones)
+        if (order_top, order_bottom) != (top, bottom):
+            zone.metadata["vss3_order_top"] = order_top
+            zone.metadata["vss3_order_bottom"] = order_bottom
         self._emit(zone, bar, "ZONE_CREATED")
         if start_armed:
             boundary = top if demand else bottom
@@ -719,7 +791,12 @@ class LebPrimeEngine(IndicatorEngine):
             zone.departure_distance = distance
             zone.departure_distance_price = distance
             zone.departure_distance_atr = distance / atr if atr else None
-            self._emit(zone, bar, "LIMIT_CREATED", price=entry)
+            if self._vss3_too_young(candidate, bar):
+                # VSS3 age rule: the LIMIT goes out once the zone is old enough (see _vss3_wait_for_age).
+                zone.metadata["vss3_age_from"] = candidate.timestamp
+                zone.metadata["vss3_age_from_bar"] = int(candidate.index)
+            else:
+                self._emit(zone, bar, "LIMIT_CREATED", price=entry)
             self._set_candidate_outcome(
                 diagnostic,
                 "LIMIT_CREATED",
@@ -900,6 +977,8 @@ class LebPrimeEngine(IndicatorEngine):
             zone.tp1_final_bar_index = bar.index
             zone.tp1_final_time = bar.timestamp
         self._emit(zone, bar, state, price=event_price, reason=reason)
+        if state == "SL_HIT":
+            self._vss3_watch_flip(zone, bar)
 
     def _update_excursions(self, zone: ZoneRecord, bar: Candle, demand: bool) -> None:
         risk = abs(float(zone.entry_price) - float(zone.sl_price)) if zone.entry_price is not None and zone.sl_price is not None else None
@@ -1255,7 +1334,7 @@ class LebPrimeEngine(IndicatorEngine):
             return bar.high >= level if against else bar.low <= level
 
         if zone.activated_bar_index is None:
-            if bar.index <= int(zone.limit_created_bar_index):
+            if bar.index <= self._trade_start_bar(zone):
                 return
             if bool(self.parameters.get("cancel_on_weekend", False)) and len(self._bars) > 1:
                 from datetime import datetime
@@ -1272,7 +1351,7 @@ class LebPrimeEngine(IndicatorEngine):
                     self._emit(zone, bar, "CANCELED", reason=zone.terminal_reason)
                     return
             expiry = int(self.parameters.get("limit_expiry_bars", 0) or 0)
-            if expiry > 0 and bar.index - int(zone.limit_created_bar_index) > expiry:
+            if expiry > 0 and bar.index - self._trade_start_bar(zone) > expiry:
                 # Zone expiry: an untouched LIMIT older than N candles is cancelled.
                 zone.terminal_state = "CANCELED"
                 zone.terminal_bar_index = bar.index
@@ -1449,6 +1528,248 @@ class LebPrimeEngine(IndicatorEngine):
         elif touched(entry1, True) or (close_mode and self._stop_confirmed(bar, demand, stop)):
             self._finish_live(zone, bar, "TP1_FINAL", bar.close, tp1, "Price returned to Entry 1 after TP1; closed at candle close")
 
+    # ------------------------------------------------------------------
+    # VSS3 pieces (Live model)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _trade_start_bar(zone: ZoneRecord) -> int:
+        """Candle whose close placed the LIMIT (the VSS3 age rule can place it after the zone was armed)."""
+        placed = zone.metadata.get("vss3_limit_bar")
+        return int(placed) if placed is not None else int(zone.limit_created_bar_index)
+
+    def _vss3_too_young(self, candidate: Candle, bar: Candle) -> bool:
+        """VSS3 age rule: is the zone younger than ``vss3_min_zone_age_bars`` candles at this candle's close?
+
+        Measured in time, as VSS3 does (the replica compares bar times): the candle must open at least
+        N x timeframe after the candidate candle opened, so a daily break or weekend counts as elapsed time.
+        Falls back to counting candles when the timestamps or timeframe cannot be read."""
+        min_age = int(self.parameters.get("vss3_min_zone_age_bars", 0) or 0) if self._live_mode() else 0
+        if min_age <= 0:
+            return False
+        tf_minutes = self._timeframe_minutes()
+        try:
+            from datetime import datetime
+
+            elapsed = (datetime.fromisoformat(bar.timestamp) - datetime.fromisoformat(candidate.timestamp)).total_seconds() / 60.0
+        except (TypeError, ValueError):
+            tf_minutes = 0
+        if tf_minutes <= 0:
+            return bar.index - candidate.index < min_age
+        return elapsed < min_age * tf_minutes - 1e-9
+
+    def _vss3_wait_for_age(self, zone: ZoneRecord, bar: Candle) -> bool:
+        """VSS3 age rule. True while the zone's LIMIT is still held back (nothing else to do this candle).
+
+        The LIMIT goes out at the close of the first candle where the zone is old enough (``_vss3_too_young``,
+        counted from the candidate candle). Until then a close beyond the far edge cancels the zone, as it would
+        cancel a resting LIMIT."""
+        age_from = zone.metadata.get("vss3_age_from")
+        if age_from is None or zone.metadata.get("vss3_limit_bar") is not None or zone.activated_bar_index is not None:
+            return False
+        demand = zone.side == "DEMAND"
+        if bar.index <= int(zone.limit_created_bar_index):
+            return True
+        if self._post_limit_invalidated(bar, demand, zone.zone_top, zone.zone_bottom):
+            zone.terminal_state = "CANCELED"
+            zone.terminal_bar_index = bar.index
+            zone.terminal_time = bar.timestamp
+            zone.result_r = 0.0
+            zone.terminal_reason = "Zone invalidated before it was old enough for the LIMIT (VSS3 age rule)"
+            self._emit(zone, bar, "CANCELED", reason=zone.terminal_reason)
+            return True
+        candidate = Candle(int(zone.metadata.get("vss3_age_from_bar", zone.candidate_bar_index or 0)), str(age_from), 0.0, 0.0, 0.0, 0.0)
+        if not self._vss3_too_young(candidate, bar):
+            zone.metadata["vss3_limit_bar"] = bar.index
+            zone.metadata["vss3_limit_time"] = bar.timestamp
+            self._emit(zone, bar, "LIMIT_CREATED", price=float(zone.entry1), reason="VSS3 age rule: zone old enough")
+        return True
+
+    def _vss3_extra_zone(self, demand: bool, top: float, bottom: float, bar: Candle, *, zone_type: str, zone_id: str,
+                         source: Candle, entry: float, atr: float | None, metadata: dict) -> ZoneRecord:
+        """Create and arm an extra VSS3 zone (type B or flip): LIMIT at ``entry``, stop beyond the far edge
+        plus the VSS3 buffer, managed by the normal Live-model trade rules from the next candle."""
+        buffer = self._vss3_buffer()
+        stop = bottom - buffer if demand else top + buffer
+        risk = abs(entry - stop)
+        tp1_r, tp2_r = self._tp_multiples()
+        tp1 = entry + risk * tp1_r if demand else entry - risk * tp1_r
+        tp2 = entry + risk * tp2_r if demand else entry - risk * tp2_r
+        zone = ZoneRecord(
+            engine_zone_id=zone_id,
+            side="DEMAND" if demand else "SUPPLY",
+            source_bar_index=source.index,
+            source_time=source.timestamp,
+            zone_top=top,
+            zone_bottom=bottom,
+            created_bar_index=bar.index,
+            created_time=bar.timestamp,
+            symbol=self.symbol,
+            timeframe=self.timeframe,
+            zone_type=zone_type,
+            indicator_version=LEBPRIME_INDICATOR_VERSION,
+            is_flipped=zone_type == VSS3_FLIP,
+            parent_zone_id=metadata.get("vss3_parent_zone_id"),
+            source_open=source.open,
+            source_high=source.high,
+            source_low=source.low,
+            source_close=source.close,
+            candidate_bar_index=bar.index,
+            candidate_time=bar.timestamp,
+            zone_mid=(top + bottom) / 2.0,
+            zone_width_price=top - bottom,
+            zone_width_points=top - bottom,
+            zone_width_atr=(top - bottom) / atr if atr else None,
+            atr_at_source=atr,
+            confirmed_bar_index=bar.index,
+            confirmed_time=bar.timestamp,
+            armed_bar_index=bar.index,
+            armed_time=bar.timestamp,
+            limit_created_bar_index=bar.index,
+            limit_created_time=bar.timestamp,
+            entry1=entry,
+            entry2=bottom if demand else top,
+            entry_price=entry,
+            sl_price=stop,
+            structural_swing_kind="VSS3_FAR_EDGE",
+            tp1_price=tp1,
+            tp2_price=tp2,
+            tp_price=tp2,
+            risk_distance=risk,
+            reward_distance=abs(tp2 - entry),
+            rr=tp2_r,
+            buffer_used=buffer,
+            departure_price=bar.close,
+            departure_close=bar.close,
+            departure_boundary=entry,
+            departure_distance=abs(bar.close - entry),
+            departure_distance_price=abs(bar.close - entry),
+            creation_reason=zone_type.lower(),
+            metadata={"vss3_extra": True, "pine_state": VSS3_EXTRA_STATE, "indicator_version": LEBPRIME_INDICATOR_VERSION, **metadata},
+        )
+        self._sync_open_zones()
+        self._zones.append(zone)
+        self._open_zones.append(zone)
+        self._pool_len = len(self._zones)
+        self._emit(zone, bar, "ZONE_CREATED")
+        self._emit(zone, bar, "LIMIT_CREATED", price=entry)
+        return zone
+
+    def _vss3_extra_id(self, demand: bool, bar: Candle, tag: str) -> str:
+        """Deterministic id for an extra zone: prefix-TF-side-MMDD-<tag><HHMM> (+ a counter for repeats)."""
+        base = self._zone_id(demand, bar)
+        prefix = base.rsplit("-", 1)[0]
+        stamp = bar.timestamp[11:16].replace(":", "")
+        zone_id = f"{prefix}-{tag}{stamp}"
+        taken = {zone.engine_zone_id for zone in self._sync_open_zones()}
+        n = 1
+        while (zone_id if n == 1 else f"{zone_id}{n}") in taken:
+            n += 1
+        return zone_id if n == 1 else f"{zone_id}{n}"
+
+    def _vss3_detect_type_b(self, bar: Candle) -> None:
+        """VSS3 type B zone (the replica's "first of 4"): the last four candles all close the same way and the
+        candle before them closed the other way. The zone is the first of the four: from its low up by
+        ``vss3_type_b_width_pct`` % (buy) or from its high down (sell). A LIMIT is placed only on this candle,
+        and only if it closes completely beyond the zone by at least ``vss3_type_b_min_dist_pct`` %.
+        As in the replica (no body threshold), a candle that does not close up counts as a down candle."""
+        if not self._live_mode() or not bool(self.parameters.get("vss3_type_b_zones", False)):
+            return
+        if len(self._bars) < VSS3_TYPE_B_RUN + 1:
+            return
+        run = self._bars[-VSS3_TYPE_B_RUN:]
+        before = self._bars[-VSS3_TYPE_B_RUN - 1]
+        base = run[0]
+        ups = sum(1 for item in run if item.close > item.open)
+        if ups == VSS3_TYPE_B_RUN and before.close < before.open:
+            demand = True
+        elif ups == 0 and before.close > before.open:
+            demand = False
+        else:
+            return
+        try:
+            from datetime import datetime
+
+            span = (datetime.fromisoformat(bar.timestamp) - datetime.fromisoformat(base.timestamp)).total_seconds() / 60.0
+        except ValueError:
+            return
+        tf_minutes = self._timeframe_minutes()
+        if tf_minutes and span > (VSS3_TYPE_B_RUN - 1) * tf_minutes + 1e-9:
+            return  # a gap (weekend, daily break, missing candles) inside the run: the replica never prints it
+        pct = float(self.parameters.get("vss3_type_b_width_pct", 0.033)) / 100.0
+        if demand:
+            bottom = base.low
+            top = bottom + bottom * pct
+            killed = min(bar.open, bar.close) < bottom
+            beyond = bar.low > top and bar.close > top
+            edge = top
+        else:
+            top = base.high
+            bottom = top - top * pct
+            killed = max(bar.open, bar.close) > top
+            beyond = bar.high < bottom and bar.close < bottom
+            edge = bottom
+        if killed or not beyond or not bar.close:
+            return
+        if abs(bar.close - edge) / abs(bar.close) * 100.0 < float(self.parameters.get("vss3_type_b_min_dist_pct", 0.15)):
+            return
+        self._vss3_extra_zone(demand, top, bottom, bar, zone_type=VSS3_TYPE_B, zone_id=self._vss3_extra_id(demand, bar, "VB"),
+                              source=base, entry=edge, atr=self._atr(20), metadata={"vss3_piece": "type_b"})
+
+    def _timeframe_minutes(self) -> int:
+        tf = str(self.timeframe).upper()
+        try:
+            if tf.startswith("M"):
+                return int(tf[1:])
+            if tf.startswith("H"):
+                return 60 * int(tf[1:])
+        except ValueError:
+            return 0
+        return 0
+
+    def _vss3_watch_flip(self, zone: ZoneRecord, bar: Candle) -> None:
+        """A trade stopped at its first stop: watch its zone for a VSS3 flip (not for flips themselves)."""
+        if not self._live_mode() or not bool(self.parameters.get("vss3_flips", False)) or zone.zone_type == VSS3_FLIP:
+            return
+        md = zone.metadata or {}
+        top = float(md.get("vss3_order_top", zone.zone_top))
+        bottom = float(md.get("vss3_order_bottom", zone.zone_bottom))
+        self._vss3_flip_watch.append({"zone_id": zone.engine_zone_id, "demand": zone.side == "DEMAND", "top": top, "bottom": bottom, "from_bar": bar.index})
+
+    def _vss3_check_flips(self, bar: Candle) -> None:
+        """VSS3 flip: after a buy zone's trade was stopped, the first candle (from the stop candle on) that is
+        completely below the zone and closes at least ``vss3_flip_dist_pct`` % under it places a SELL LIMIT at
+        the zone's bottom, stop above its top + the VSS3 buffer (mirror for sell zones). A candle body back above
+        the zone's top (below the bottom for sells) first ends the watch without a flip."""
+        if not self._vss3_flip_watch:
+            return
+        dist = float(self.parameters.get("vss3_flip_dist_pct", 0.10))
+        keep: list[dict] = []
+        for item in self._vss3_flip_watch:
+            if bar.index < int(item["from_bar"]):
+                keep.append(item)
+                continue
+            if bar.index - int(item["from_bar"]) >= VSS3_FLIP_WATCH_MAX_BARS:
+                continue
+            top, bottom = float(item["top"]), float(item["bottom"])
+            if item["demand"]:
+                if max(bar.open, bar.close) > top:
+                    continue
+                printed = bar.high < bottom and bar.close < bottom and bar.close and (bottom - bar.close) / bar.close * 100.0 >= dist
+            else:
+                if min(bar.open, bar.close) < bottom:
+                    continue
+                printed = bar.low > top and bar.close > top and bar.close and (bar.close - top) / bar.close * 100.0 >= dist
+            if not printed:
+                keep.append(item)
+                continue
+            flip_demand = not item["demand"]
+            entry = top if flip_demand else bottom  # the old zone's far edge = the flipped zone's near edge
+            self._vss3_extra_zone(flip_demand, top, bottom, bar, zone_type=VSS3_FLIP, zone_id=self._vss3_extra_id(flip_demand, bar, "VF"),
+                                  source=bar, entry=entry, atr=self._atr(20),
+                                  metadata={"vss3_piece": "flip", "vss3_parent_zone_id": item["zone_id"]})
+        self._vss3_flip_watch = keep
+
     def _prune_open_zones(self) -> None:
         self._open_zones = [zone for zone in self._sync_open_zones() if self._zone_needs_work(zone)]
 
@@ -1535,7 +1856,10 @@ class LebPrimeEngine(IndicatorEngine):
                 if parity:
                     self._pine_lifecycle(zone, bar)
                 if not zone.terminal_state and zone.limit_created_bar_index is not None:
+                    if self._vss3_wait_for_age(zone, bar):
+                        continue
                     self._manage_zone_live(zone, bar)
+            self._vss3_check_flips(bar)
             self._prune_open_zones()
             return
         self._manage_zones_pine(bar)
@@ -1740,6 +2064,8 @@ class LebPrimeEngine(IndicatorEngine):
                 context.update({"raw_zone_top": raw_top, "raw_zone_bottom": raw_bottom, "clamped_zone_top": top, "clamped_zone_bottom": bottom,
                                 "base_high": self._range_high(int(compact["start_offset"]), int(compact["end_offset"])),
                                 "base_low": self._range_low(int(compact["start_offset"]), int(compact["end_offset"])), "base_mode": compact["mode"]})
+                if self._live_mode() and float(self.parameters.get("vss3_width_clamp_atr", 0.0) or 0.0) > 0.0:
+                    context["vss3_atr20"] = self._atr(20)
                 diagnostic = self._new_candidate_diagnostic(True, raw_top, raw_bottom, top, bottom, max(0, len(self._bars) - 1 - source_offset), target_offset, compact, zone_id, bar, atr, context, same_side_spacing_ok=True, initial_overlap_ok=not overlap, width_ok=width_ok)
                 context["candidate_diagnostic"] = diagnostic
                 if width_ok and not overlap:
@@ -1775,6 +2101,8 @@ class LebPrimeEngine(IndicatorEngine):
                 context.update({"raw_zone_top": raw_top, "raw_zone_bottom": raw_bottom, "clamped_zone_top": top, "clamped_zone_bottom": bottom,
                                 "base_high": self._range_high(int(compact["start_offset"]), int(compact["end_offset"])),
                                 "base_low": self._range_low(int(compact["start_offset"]), int(compact["end_offset"])), "base_mode": compact["mode"]})
+                if self._live_mode() and float(self.parameters.get("vss3_width_clamp_atr", 0.0) or 0.0) > 0.0:
+                    context["vss3_atr20"] = self._atr(20)
                 diagnostic = self._new_candidate_diagnostic(False, raw_top, raw_bottom, top, bottom, max(0, len(self._bars) - 1 - source_offset), target_offset, compact, zone_id, bar, atr, context, same_side_spacing_ok=True, initial_overlap_ok=not overlap, width_ok=width_ok)
                 context["candidate_diagnostic"] = diagnostic
                 if width_ok and not overlap:
@@ -1801,4 +2129,6 @@ class LebPrimeEngine(IndicatorEngine):
         self._prev_bull_qual = bull_qual
         self._prev_bear_qual = bear_qual
         self._process_pending(bar, atr)
+        if can_detect:
+            self._vss3_detect_type_b(bar)
         self._manage_zones(bar)
