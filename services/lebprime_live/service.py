@@ -58,6 +58,16 @@ AUDIT_EVENTS = {
 
 # TradingView chart parity for LebPrime Signals v3.4.0 (see _parameters).
 V340_CHART_DEFAULTS = {"tv_zone_parity": True, "zone_window_bars": 500}
+# VSS3 pieces on the V1 LebPrime zones (engine parameters, see the "VSS3 pieces" group). On by default for the
+# V1 bot; any of them can be switched off in lebprime_v3_4_0.parameters (an explicit value always wins).
+# All five off = the plain LebPrime V1 behaviour.
+VSS3_LIVE_DEFAULTS = {
+    "vss3_far_edge_sl": True,        # stop at the zone's far edge + VSS3 buffer (gold $2, US30/NAS 20 points)
+    "vss3_width_clamp_atr": 1.0,     # order zone no wider than 1 x ATR(20)
+    "vss3_min_zone_age_bars": 10,    # LIMIT only once the zone is 10 candles old
+    "vss3_type_b_zones": True,       # extra "first of 4" zones
+    "vss3_flips": True,              # flip a zone after its trade is stopped at the first stop
+}
 WINDOW_WARMUP_BARS = 300
 
 # Fast polling: after a context's first (full) fetch only the newest candles are requested. The request covers
@@ -174,6 +184,8 @@ class LebPrimeLiveService:
         # lifecycle (not by the bot's trades) and only the last 500 candles create zones, like a freshly
         # loaded chart ("Recent history bars" = 500). An explicit value in the config still wins.
         for name, value in V340_CHART_DEFAULTS.items():
+            parameters.setdefault(name, value)
+        for name, value in VSS3_LIVE_DEFAULTS.items():
             parameters.setdefault(name, value)
         return parameters
 
@@ -1685,7 +1697,9 @@ class LebPrimeLiveService:
     @staticmethod
     def _timeframe_minutes(timeframe: str) -> int:
         text = str(timeframe or "").upper()
-        return max(1, int(text[1:])) if text.startswith("M") and text[1:].isdigit() else 1
+        if text[1:].isdigit() and text[:1] in ("M", "H"):
+            return max(1, int(text[1:])) * (60 if text.startswith("H") else 1)
+        return 1
 
     def _orphan_trail_stop(self, context: LiveContext, side: str, fill: float, original_sl: float, fill_time: pd.Timestamp) -> tuple[float | None, dict[str, Any]]:
         """The protective stop the Trail exit would hold now, from closed candles since the fill only.

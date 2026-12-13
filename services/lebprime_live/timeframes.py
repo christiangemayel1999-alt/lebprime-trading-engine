@@ -9,7 +9,7 @@ import pandas as pd
 from trading_bot.core.timeframes import normalize_timeframe_label, resolve_timeframe
 
 
-TIMEFRAMES: tuple[str, ...] = ("M1", "M3", "M5", "M15", "M30", "M45")
+TIMEFRAMES: tuple[str, ...] = ("M1", "M3", "M5", "M15", "M30", "M45", "H1")
 MT5_TIMEFRAME_LABELS: dict[str, str] = {label: label for label in TIMEFRAMES}
 
 
