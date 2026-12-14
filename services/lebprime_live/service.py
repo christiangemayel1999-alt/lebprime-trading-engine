@@ -18,6 +18,7 @@ import pandas as pd
 from services.indicator_lab.lebprime_engine import LebPrimeEngine
 from services.indicator_lab.models import Candle, ZoneEvent, ZoneRecord
 from services.lebprime_live.repository import LebPrimeLiveRepository
+from services.lebprime_live import exposure as exposure_rules
 from services.indicator_lab.features import feature_columns
 
 RECORDED_ZONE_KEYS = frozenset(
@@ -136,6 +137,11 @@ class LiveContext:
 
 ORDER_WINDOW_REASONS = {"ROLLOVER_GUARD", "WEEKEND_GUARD", "OUTSIDE_TRADE_HOURS"}
 WINDOW_CANCEL_PREFIX = "WINDOW_CANCELLED:"
+# Exposure rules (``lebprime_v3_4_0.risk_cap``): an order skipped or cancelled for these reasons is re-tried by the
+# window-restore loop, so it goes back to the broker once there is room again (the placement path re-checks everything).
+EXPOSURE_REASONS = {"RISK_CAP", "PRICE_AREA_TAKEN", "EXPOSURE_UNAVAILABLE"}
+RESTORABLE_REASONS = ORDER_WINDOW_REASONS | EXPOSURE_REASONS
+RISK_CAP_CHECK_SECONDS = 15
 WINDOW_RESTORE_PREFIX = "WINDOW_RESTORE_REQUESTED:"
 WINDOW_RESTORE_RETRY_SECONDS = 60
 
@@ -410,6 +416,7 @@ class LebPrimeLiveService:
         if self.live_requested:
             self._reconcile_broker_execution(now)
             self._manage_orphaned_broker_entries(now)
+            self._enforce_risk_cap(now)
             self._refresh_risk_guard(now)
             self._apply_order_window_guards(now)
             if execution_enabled and not execution_block_reason:
@@ -1079,6 +1086,10 @@ class LebPrimeLiveService:
                 )
                 self._execution_rejected(context, zone, payload, "RISK_BLOCKED", str(margin.get("reason_code") or margin.get("reason")), sent, connector)
                 return
+            exposure_block = self._exposure_block_reason(context, zone, entry_number, direction, entry, float(broker_stop), float(margin["volume"]), symbol_spec, account)
+            if exposure_block:
+                self._execution_rejected(context, zone, payload, "BLOCKED_PRECHECK", exposure_block, sent, connector)
+                return
             request, request_reason, _ = connector.build_pending_limit_request(
                 direction=direction,
                 volume=float(margin["volume"]),
@@ -1695,7 +1706,7 @@ class LebPrimeLiveService:
             # Rows cancelled before the reason was recorded: a cancel confirmed inside a window was that window's.
             closed = pd.to_datetime(entry.get("broker_closed_at"), utc=True, errors="coerce")
             return not reason and not pd.isna(closed) and self._rollover_reason(closed.to_pydatetime()) is not None
-        return status == "BLOCKED_PRECHECK" and reason in ORDER_WINDOW_REASONS and not entry.get("mt5_order_ticket")
+        return status == "BLOCKED_PRECHECK" and reason in RESTORABLE_REASONS and not entry.get("mt5_order_ticket")
 
     # ------------------------------------------------------------------ orphaned broker orders / positions
     def _engine_owned_zones(self) -> dict[str, dict[str, ZoneRecord]]:
@@ -1753,6 +1764,124 @@ class LebPrimeLiveService:
             if level is None or (trail - level) * direction > 0:
                 level = trail
         return level, info
+
+    # ------------------------------------------------------------------ total-risk cap / one order per price area
+    def _risk_cap_config(self) -> dict[str, Any]:
+        """``lebprime_v3_4_0.risk_cap``: {"enabled": true, "max_total_risk_pct": 15, "price_area_enabled": true,
+        "price_area_r": 1.0}. Defaults apply when the block is missing."""
+        cfg = self._strategy_config().get("risk_cap", {})
+        cfg = cfg if isinstance(cfg, dict) else {}
+        return {
+            "enabled": bool(cfg.get("enabled", True)),
+            "max_total_risk_pct": float(cfg.get("max_total_risk_pct", exposure_rules.DEFAULT_MAX_TOTAL_RISK_PCT)),
+            "price_area_enabled": bool(cfg.get("price_area_enabled", True)),
+            "price_area_r": float(cfg.get("price_area_r", exposure_rules.DEFAULT_PRICE_AREA_R)),
+        }
+
+    def _account_exposures(self) -> list[exposure_rules.Exposure]:
+        """The bot's open positions and pending orders on every traded symbol (broker truth). Raises on broker errors."""
+        exposures: list[exposure_rules.Exposure] = []
+        seen: set[tuple[str, str, str]] = set()
+        for logical_symbol in self._selected_symbols():
+            connector = self._connector(logical_symbol)
+            spec = connector.get_symbol_spec()
+            symbol = str(spec.get("symbol") or getattr(connector, "symbol", logical_symbol))
+            for kind, method in (("POSITION", "get_bot_positions"), ("PENDING", "get_pending_orders")):
+                if not hasattr(connector, method):
+                    continue
+                for item in getattr(connector, method)() or []:
+                    found = exposure_rules.make_exposure(symbol, kind, item, spec)
+                    if (kind, symbol, found.ticket) in seen:
+                        continue
+                    seen.add((kind, symbol, found.ticket))
+                    exposures.append(found)
+        return exposures
+
+    def _exposure_block_reason(self, context: LiveContext, zone: ZoneRecord, entry_number: int, direction: str, entry: float,
+                               broker_stop: float, volume: float, symbol_spec: dict[str, Any], account: Any) -> str | None:
+        """Why a new order must not go to the broker now (``RISK_CAP`` / ``PRICE_AREA_TAKEN`` /
+        ``EXPOSURE_UNAVAILABLE``), or None. Checked after sizing, with the order's real volume and broker stop."""
+        cfg = self._risk_cap_config()
+        if not cfg["enabled"] and not cfg["price_area_enabled"]:
+            return None
+        side = "BUY" if direction == "LONG" else "SELL"
+        symbol = str(symbol_spec.get("symbol") or context.mt5_symbol)
+        base = {"context": context.key, "zone_id": zone.engine_zone_id, "entry_number": entry_number, "symbol": symbol, "side": side, "entry": entry}
+        try:
+            exposures = self._account_exposures()
+        except Exception as exc:  # fail closed: without the broker's book the cap cannot be checked
+            self._log("lebprime_exposure_blocked", {**base, "reason": "EXPOSURE_UNAVAILABLE", "error": str(exc)}, level="WARNING")
+            return "EXPOSURE_UNAVAILABLE"
+        if cfg["price_area_enabled"] and zone.sl_price is not None:
+            width = cfg["price_area_r"] * abs(float(entry) - float(zone.sl_price))
+            own = {self._order_comment(zone.engine_zone_id, label) for label in ("ENTRY1", "ENTRY2")}
+            conflict = exposure_rules.price_area_conflict(symbol, side, float(entry), width, exposures, own)
+            if conflict is not None:
+                self._log("lebprime_price_area_blocked", {**base, "reason": "PRICE_AREA_TAKEN", "area_width": round(width, 6),
+                          "existing_kind": conflict.kind, "existing_ticket": conflict.ticket, "existing_price": conflict.price}, level="WARNING")
+                return "PRICE_AREA_TAKEN"
+        if cfg["enabled"]:
+            new_risk = exposure_rules.stop_risk(side, float(entry), float(broker_stop), float(volume), exposure_rules.value_per_price(symbol_spec))
+            balance = float(getattr(account, "balance", 0.0) or 0.0)
+            allowed, after, cap = exposure_rules.cap_allows(exposures, new_risk, balance, cfg["max_total_risk_pct"])
+            if not allowed:
+                self._log("lebprime_risk_cap_blocked", {**base, "reason": "RISK_CAP", "new_risk": round(new_risk, 2), "total_after": round(after, 2),
+                          "cap": round(cap, 2), "balance": balance, "max_total_risk_pct": cfg["max_total_risk_pct"],
+                          "open_positions": sum(1 for item in exposures if item.kind == "POSITION"), "pending_orders": sum(1 for item in exposures if item.kind == "PENDING")}, level="WARNING")
+                return "RISK_CAP"
+        return None
+
+    def _enforce_risk_cap(self, now: datetime) -> int:
+        """When the bot's open + pending risk is above the cap (orders placed before the cap existed, a restart, a
+        lower balance after losses), cancel pending orders furthest from price first until it is back under.
+        Open positions are never touched. Cancelled zones are re-placed by the restore loop once there is room.
+        Runs at most every RISK_CAP_CHECK_SECONDS (each check reads the broker book of every symbol)."""
+        cfg = self._risk_cap_config()
+        if not cfg["enabled"]:
+            return 0
+        last = self.__dict__.get("_risk_cap_checked_at")
+        if last is not None and (now - last).total_seconds() < RISK_CAP_CHECK_SECONDS:
+            return 0
+        self.__dict__["_risk_cap_checked_at"] = now
+        symbols = self._selected_symbols()
+        if not symbols:
+            return 0
+        try:
+            exposures = self._account_exposures()
+            account = self._connector(symbols[0]).get_account_info()
+            balance = float(getattr(account, "balance", 0.0) or 0.0)
+            mids: dict[str, float] = {}
+            for logical_symbol in symbols:
+                connector = self._connector(logical_symbol)
+                tick = connector.get_tick() if hasattr(connector, "get_tick") else None
+                if tick is not None:
+                    symbol = str(connector.get_symbol_spec().get("symbol") or getattr(connector, "symbol", logical_symbol))
+                    mids[symbol] = (float(self._item_value(tick, "bid", 0.0) or 0.0) + float(self._item_value(tick, "ask", 0.0) or 0.0)) / 2.0
+        except Exception as exc:
+            self._log("lebprime_risk_cap_check_failed", {"error": str(exc)}, level="ERROR")
+            return 0
+        if balance <= 0:
+            return 0
+        chosen = exposure_rules.cap_cancellations(exposures, balance, cfg["max_total_risk_pct"], lambda item: abs(item.price - mids.get(item.symbol, item.price)))
+        if not chosen:
+            return 0
+        self._log("lebprime_risk_cap_exceeded", {"total_risk": round(exposure_rules.total_risk(exposures), 2), "cap": round(exposure_rules.cap_amount(balance, cfg["max_total_risk_pct"]), 2),
+                  "balance": balance, "cancel_tickets": [item.ticket for item in chosen]}, level="WARNING")
+        cancelled = 0
+        by_ticket: dict[str, dict[str, Any]] = {}
+        for logical_symbol in symbols:
+            for entry in self.repository.broker_entries_for_symbol(logical_symbol, ("PENDING", "PLACING")):
+                if entry.get("mt5_order_ticket"):
+                    by_ticket[str(entry["mt5_order_ticket"])] = entry
+        for item in chosen:
+            entry = by_ticket.get(item.ticket)
+            owner = self.contexts.get(str((entry or {}).get("context_key")))
+            if entry is None or owner is None:
+                self._log("lebprime_risk_cap_cancel_skipped", {"ticket": item.ticket, "symbol": item.symbol, "reason": "NO_BOT_RECORD"}, level="WARNING")
+                continue
+            result = self._cancel_broker_entry(owner, SimpleZone(str(entry["zone_id"])), entry, "RISK_CAP")
+            cancelled += int(bool(result.get("ok")))
+        return cancelled
 
     def _manage_orphaned_broker_entries(self, now: datetime) -> None:
         """Protect broker orders/positions whose zone the engine no longer manages.
@@ -2150,7 +2279,7 @@ class LebPrimeLiveService:
                 confirmed = not any(str(self._item_value(item, "ticket", "") or "") == ticket for item in connector.get_pending_orders())
             if confirmed:
                 # Window cancellations keep their reason so the zone can be re-placed when the window ends.
-                entry.update({"broker_status": "CANCELLED", "broker_closed_at": _utc_now().isoformat(), "failure_reason": f"{WINDOW_CANCEL_PREFIX}{reason}" if reason in ORDER_WINDOW_REASONS else None, "updated_at": _utc_now().isoformat()})
+                entry.update({"broker_status": "CANCELLED", "broker_closed_at": _utc_now().isoformat(), "failure_reason": f"{WINDOW_CANCEL_PREFIX}{reason}" if reason in RESTORABLE_REASONS else None, "updated_at": _utc_now().isoformat()})
                 self.repository.upsert_broker_entry(entry)
                 self._log("lebprime_pending_order_cancelled", {"context": context.key, "zone_id": zone.engine_zone_id, "entry_number": entry["entry_number"], "ticket": ticket, "reason": reason})
             else:

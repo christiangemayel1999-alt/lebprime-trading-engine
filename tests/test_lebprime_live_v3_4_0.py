@@ -27,6 +27,7 @@ def _config(*, enabled: bool = False, mode: str = "DRY") -> dict:
             "parameters": {"gold_buffer": 1.0, "us30_buffer": 30.0, "nas_buffer": 15.0},
             "max_spread_points": 25.0,
             "rollover_guard": {"enabled": False},  # tests run at any time of the week
+            "risk_cap": {"enabled": False, "price_area_enabled": False},  # covered in test_lebprime_risk_cap.py
         },
         "execution": {"max_spread_points": 25.0},
     }
