@@ -189,6 +189,17 @@ class LebPrimeLiveService:
             parameters.setdefault(name, value)
         return parameters
 
+    def _parameters_for_timeframe(self, parameters: dict[str, Any], timeframe: str) -> dict[str, Any]:
+        """``lebprime_v3_4_0.parameters_by_timeframe`` ({"M1": {"vss3_trend_filter": false}, ...}) overrides
+        engine parameters for one timeframe; every other timeframe keeps ``parameters``."""
+        result = copy.deepcopy(parameters)
+        configured = self._strategy_config().get("parameters_by_timeframe", {})
+        if isinstance(configured, dict):
+            for key, overrides in configured.items():
+                if isinstance(overrides, dict) and normalize_lebprime_timeframe(key) == timeframe:
+                    result.update(copy.deepcopy(overrides))
+        return result
+
     def _selected_symbols(self) -> list[str]:
         configured = self._strategy_config().get("symbols", list(DEFAULT_SYMBOLS))
         return [resolve_symbol(item).logical_symbol for item in configured]
@@ -219,7 +230,9 @@ class LebPrimeLiveService:
                     logical_symbol=logical_symbol,
                     mt5_symbol=mapping.mt5_symbol,
                     timeframe=timeframe,
-                    engine=LiveLebPrimeEngine(copy.deepcopy(parameters), symbol=logical_symbol, timeframe=timeframe),
+                    engine=LiveLebPrimeEngine(
+                        self._parameters_for_timeframe(parameters, timeframe), symbol=logical_symbol, timeframe=timeframe
+                    ),
                 )
         self.contexts = contexts
 

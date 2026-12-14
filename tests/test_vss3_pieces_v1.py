@@ -81,6 +81,19 @@ def test_service_turns_the_pieces_on_by_default_and_config_can_turn_them_off(tmp
     assert {name: params[name] for name in ALL_OFF} == ALL_OFF
 
 
+
+def test_parameters_by_timeframe_turns_the_trend_filter_off_for_m1_to_m5_only(tmp_path):
+    base = {"lebprime_v3_4_0": {"enabled": False, "execution_mode": "DRY", "symbols": ["XAUUSD", "US30"],
+                                "timeframes": ["M1", "M3", "M5", "M15", "H1"],
+                                "parameters": {"gold_buffer": 1.0, "vss3_trend_filter": True},
+                                "parameters_by_timeframe": {tf: {"vss3_trend_filter": False} for tf in ("M1", "M3", "5min")},
+                                "rollover_guard": {"enabled": False}}}
+    service = LebPrimeLiveService(base, tmp_path / "t.db", connector_factory=lambda mapping: None, risk_state={})
+    trend = {key: ctx.engine.parameters["vss3_trend_filter"] for key, ctx in service.contexts.items()}
+    assert trend == {f"{s}-{tf}": tf in ("M15", "H1") for s in ("XAUUSD", "US30") for tf in ("M1", "M3", "M5", "M15", "H1")}
+    assert service.contexts["XAUUSD-M1"].engine.parameters["gold_buffer"] == 1.0
+    assert base["lebprime_v3_4_0"]["parameters"]["vss3_trend_filter"] is True
+
 # ------------------------------------------------------------------ a) far-edge stop
 
 def _engine(symbol: str = "XAUUSD", **extra) -> LebPrimeEngine:
