@@ -1,0 +1,200 @@
+"""Total-risk cap and one order per price area (lebprime_v3_4_0.risk_cap)."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from services.lebprime_live import exposure as rules
+from services.lebprime_live.service import WINDOW_CANCEL_PREFIX
+from tests.test_lebprime_live_v3_4_0 import _FakeConnector, _FakeRiskManager, _config, _limit_event, _service, _zone
+from services.lebprime_live import LebPrimeLiveService
+
+NOW = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+
+
+# ---------------------------------------------------------------- pure rules
+def _exp(kind, side, price, sl, volume=1.0, vpp=1.0, symbol="US30", ticket="1", comment=""):
+    return rules.Exposure(symbol, side, kind, ticket, price, sl, volume, vpp, rules.stop_risk(side, price, sl, volume, vpp), comment)
+
+
+def test_stop_risk_uses_broker_stop_and_ignores_locked_stops():
+    assert rules.stop_risk("SELL", 49273.2, 49334.2, 0.5, 1.0) == pytest.approx(30.5)
+    assert rules.stop_risk("BUY", 3700.0, 3690.0, 0.05, 100.0) == pytest.approx(50.0)
+    assert rules.stop_risk("SELL", 3715.31, 3700.97, 0.05, 100.0) == 0.0  # trailed past the open price: nothing at risk
+    assert rules.stop_risk("BUY", 3700.0, 0.0, 0.05, 100.0) == 0.0
+
+
+def test_side_of_positions_and_orders():
+    assert rules.side_of("POSITION", 0) == "BUY" and rules.side_of("POSITION", 1) == "SELL"
+    assert [rules.side_of("PENDING", t) for t in (2, 3, 4, 5)] == ["BUY", "SELL", "BUY", "SELL"]
+
+
+def test_value_per_price_from_tick_value_and_size():
+    assert rules.value_per_price({"trade_tick_size": 0.01, "trade_tick_value": 1.0}) == pytest.approx(100.0)  # gold
+    assert rules.value_per_price({"trade_tick_size": 0.1, "trade_tick_value": 0.1}) == pytest.approx(1.0)    # US30
+
+
+def test_cap_allows_until_the_cap():
+    book = [_exp("PENDING", "SELL", 100, 130, ticket=str(i)) for i in range(4)]  # 4 x 30 = 120
+    ok, after, cap = rules.cap_allows(book, 30, balance=1000, max_total_risk_pct=15)
+    assert ok and after == pytest.approx(150) and cap == pytest.approx(150)
+    ok, after, _ = rules.cap_allows(book, 31, balance=1000, max_total_risk_pct=15)
+    assert not ok and after == pytest.approx(151)
+
+
+def test_cap_cancels_furthest_pending_first_and_never_positions():
+    book = [
+        _exp("POSITION", "SELL", 100, 160, ticket="P"),        # 60, never cancelled
+        _exp("PENDING", "SELL", 101, 131, ticket="near"),      # 30
+        _exp("PENDING", "SELL", 140, 170, ticket="far"),       # 30
+        _exp("PENDING", "SELL", 120, 150, ticket="mid"),       # 30
+    ]
+    chosen = rules.cap_cancellations(book, balance=1000, max_total_risk_pct=10, distance=lambda e: abs(e.price - 100))
+    assert [e.ticket for e in chosen] == ["far", "mid"]  # 150 -> 120 -> 90 <= cap 100
+    chosen = rules.cap_cancellations(book, balance=1000, max_total_risk_pct=12, distance=lambda e: abs(e.price - 100))
+    assert [e.ticket for e in chosen] == ["far"]  # 150 -> 120 <= cap 120
+    assert rules.cap_cancellations(book, balance=1000, max_total_risk_pct=15, distance=lambda e: 0) == []
+
+
+def test_price_area_conflict_same_symbol_side_within_width_only():
+    book = [_exp("PENDING", "SELL", 49273.2, 49334.2, ticket="A"), _exp("PENDING", "SELL", 49209.7, 49282.7, ticket="B"),
+            _exp("PENDING", "BUY", 49280.0, 49200.0, ticket="buy"), _exp("PENDING", "SELL", 49282.0, 49330.0, symbol="USTEC", ticket="other")]
+    assert rules.price_area_conflict("US30", "SELL", 49282.7, 30.0, book).ticket == "A"
+    assert rules.price_area_conflict("US30", "SELL", 49245.0, 30.0, book).ticket == "A"   # A 28.2 away, B 35.3 (outside)
+    assert rules.price_area_conflict("US30", "SELL", 49240.0, 40.0, book).ticket == "B"   # both inside: the nearest
+    assert rules.price_area_conflict("US30", "SELL", 49150.0, 30.0, book) is None
+    assert rules.price_area_conflict("US30", "BUY", 49100.0, 30.0, book) is None
+    assert rules.price_area_conflict("US30", "SELL", 49282.7, 0.0, book) is None
+
+
+def test_price_area_ignores_the_zones_own_orders():
+    book = [_exp("PENDING", "SELL", 100.0, 110.0, ticket="E1", comment="LP340-ABC-ENTRY1")]
+    assert rules.price_area_conflict("US30", "SELL", 101.0, 5.0, book, {"LP340-ABC-ENTRY1", "LP340-ABC-ENTRY2"}) is None
+
+
+# ---------------------------------------------------------------- service integration
+class _BookConnector(_FakeConnector):
+    """Fake broker that keeps type / price / SL / volume of every order so the exposure rules can read them."""
+
+    balance = 1000.0
+
+    def get_account_info(self):
+        return SimpleNamespace(trade_mode=0, trade_allowed=True, balance=self.balance, equity=self.balance, margin=0, margin_free=self.balance)
+
+    def get_symbol_spec(self, force_refresh=False):
+        spec = super().get_symbol_spec(force_refresh)
+        spec.update({"symbol": self.mapping.mt5_symbol, "trade_tick_size": 0.01, "trade_tick_value": 0.01})  # 1 money / price unit / lot
+        return spec
+
+    def send_order(self, request, dry_run=False):
+        result = super().send_order(request, dry_run)
+        order = self.pending[-1]
+        order.type = request["type"]; order.sl = request["sl"]; order.symbol = request["symbol"]
+        return result
+
+
+class _Risk(_FakeRiskManager):
+    def __init__(self, volume=1.0):
+        super().__init__(); self.volume = volume
+
+    def calculate_position_size(self, *args, **kwargs):
+        self.adjustments.append(kwargs["risk_adjustment"]); return {"valid": True, "volume": self.volume}
+
+
+def _live(tmp_path, risk_cap, volume=1.0):
+    config = _config(enabled=True, mode="LIVE")
+    config["lebprime_v3_4_0"]["risk_cap"] = risk_cap
+    connectors = {}
+    service = LebPrimeLiveService(config, tmp_path / "live.db", connector_factory=lambda m: connectors.setdefault(m.logical_symbol, _BookConnector(m)),
+                                  risk_manager=_Risk(volume), risk_state={})
+    assert service.start()[0]
+    for context in service.contexts.values():
+        context.engine.parameters["entry2_mode"] = "Off"; context.engine.parameters["exit_mode"] = "Trail"
+    return service, connectors
+
+
+def _place(service, key, zone):
+    service._register_limit(service.contexts[key], zone, _limit_event(zone), execute=True)
+    return service.repository.broker_entry(zone.engine_zone_id, 1)
+
+
+def test_second_timeframe_order_in_the_same_area_is_skipped(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": False, "price_area_enabled": True})
+    first = _zone("XAU-1M-S-1214-A", "SUPPLY", "XAUUSD", "M1", 120, 122)       # entry 120, SL 123 -> R 3
+    same_area = _zone("XAU-5M-S-1214-B", "SUPPLY", "XAUUSD", "M5", 121, 123)   # entry 121: 1 away < 1R
+    other_area = _zone("XAU-15M-S-1214-C", "SUPPLY", "XAUUSD", "M15", 130, 132)  # 10 away
+    assert _place(service, "XAUUSD-M1", first)["broker_status"] == "PENDING"
+    skipped = _place(service, "XAUUSD-M5", same_area)
+    assert skipped["broker_status"] == "BLOCKED_PRECHECK" and skipped["failure_reason"] == "PRICE_AREA_TAKEN"
+    assert _place(service, "XAUUSD-M15", other_area)["broker_status"] == "PENDING"
+    assert len(connectors["XAUUSD"].sent) == 2
+    # an order on the other side is a different area
+    buy = _zone("XAU-5M-B-1214-D", "DEMAND", "XAUUSD", "M5", 105, 107)
+    assert _place(service, "XAUUSD-M5", buy)["broker_status"] == "PENDING"
+
+
+def test_new_order_over_the_total_risk_cap_is_skipped_and_logged(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 15, "price_area_enabled": False}, volume=20.0)
+    # each order: broker stop 3 price units beyond the entry x 20 lots x 1 money = 60; cap 15% of 1000 = 150
+    zones = [_zone(f"XAU-1M-S-1214-Z{i}", "SUPPLY", "XAUUSD", "M1", 120 + 10 * i, 122 + 10 * i) for i in range(3)]
+    rows = [_place(service, "XAUUSD-M1", zone) for zone in zones]
+    assert [row["broker_status"] for row in rows] == ["PENDING", "PENDING", "BLOCKED_PRECHECK"]
+    assert rows[2]["failure_reason"] == "RISK_CAP"
+    assert len(connectors["XAUUSD"].sent) == 2
+
+
+def test_risk_counts_every_symbol(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 15, "price_area_enabled": False}, volume=20.0)
+    assert _place(service, "XAUUSD-M1", _zone("XAU-1M-S-1214-X", "SUPPLY", "XAUUSD", "M1", 120, 122))["broker_status"] == "PENDING"
+    assert _place(service, "US30-M1", _zone("US30-1M-S-1214-X", "SUPPLY", "US30", "M1", 220, 222))["broker_status"] == "PENDING"
+    assert _place(service, "NAS100-M1", _zone("NAS-1M-S-1214-X", "SUPPLY", "NAS100", "M1", 320, 322))["failure_reason"] == "RISK_CAP"
+
+
+def test_scan_cancels_furthest_pending_orders_when_over_cap_and_restores_them_later(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 50, "price_area_enabled": False}, volume=20.0)
+    zones = [_zone(f"XAU-1M-S-1214-Z{i}", "SUPPLY", "XAUUSD", "M1", 120 + 10 * i, 122 + 10 * i) for i in range(4)]
+    for zone in zones:
+        assert _place(service, "XAUUSD-M1", zone)["broker_status"] == "PENDING"   # 4 x 60 = 240 <= 500
+    connector = connectors["XAUUSD"]
+    connector.balance = 1000.0
+    service.config["lebprime_v3_4_0"]["risk_cap"]["max_total_risk_pct"] = 15   # cap 150: two must go
+    assert service._enforce_risk_cap(NOW) == 2
+    # price ~110: the two furthest sells (150, 140) are cancelled, the nearest stay
+    cancelled = [service.repository.broker_entry(z.engine_zone_id, 1) for z in zones[2:]]
+    assert all(row["broker_status"] == "CANCELLED" and row["failure_reason"] == f"{WINDOW_CANCEL_PREFIX}RISK_CAP" for row in cancelled)
+    assert [service.repository.broker_entry(z.engine_zone_id, 1)["broker_status"] for z in zones[:2]] == ["PENDING", "PENDING"]
+    assert service._window_restorable(cancelled[0])
+    # throttled: a second check within 15 s does nothing
+    assert service._enforce_risk_cap(NOW) == 0
+
+
+def test_open_positions_are_never_cancelled_by_the_cap(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 1, "price_area_enabled": False})
+    connector = connectors["XAUUSD"]
+    connector.positions.append(SimpleNamespace(ticket=7, identifier=7, type=1, price_open=120.0, sl=200.0, volume=1.0, magic=234000, comment="x", symbol="XAUUSD"))
+    assert service._enforce_risk_cap(NOW) == 0
+    assert connector.canceled == []
+
+
+def test_both_rules_can_be_switched_off(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": False, "price_area_enabled": False}, volume=100.0)
+    for i in range(3):
+        assert _place(service, "XAUUSD-M1", _zone(f"XAU-1M-S-1214-Q{i}", "SUPPLY", "XAUUSD", "M1", 120 + i * 0.1, 122 + i * 0.1))["broker_status"] == "PENDING"
+
+
+def test_defaults_are_on_with_15_percent(tmp_path):
+    config = _config(enabled=True, mode="LIVE")
+    config["lebprime_v3_4_0"].pop("risk_cap")
+    service = LebPrimeLiveService(config, tmp_path / "live.db", connector_factory=lambda m: _BookConnector(m), risk_manager=_Risk(), risk_state={})
+    assert service._risk_cap_config() == {"enabled": True, "max_total_risk_pct": 15.0, "price_area_enabled": True, "price_area_r": 1.0}
+
+
+def test_broker_unavailable_fails_closed(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 15, "price_area_enabled": True})
+    zone = _zone("XAU-1M-S-1214-F", "SUPPLY", "XAUUSD", "M1", 120, 122)
+    connectors["XAUUSD"].get_pending_orders = lambda: (_ for _ in ()).throw(RuntimeError("gateway down"))
+    service._find_existing_broker_evidence = lambda *a, **k: None
+    row = _place(service, "XAUUSD-M1", zone)
+    assert row["broker_status"] == "BLOCKED_PRECHECK" and row["failure_reason"] == "EXPOSURE_UNAVAILABLE"
