@@ -62,6 +62,8 @@ V340_CHART_DEFAULTS = {"tv_zone_parity": True, "zone_window_bars": 500}
 # VSS3 pieces on the V1 LebPrime zones (engine parameters, see the "VSS3 pieces" group). On by default for the
 # V1 bot; any of them can be switched off in lebprime_v3_4_0.parameters (an explicit value always wins).
 # All five off = the plain LebPrime V1 behaviour.
+# Closed H4 candles fetched for the VSS3 trend filter: covers the 5000-candle H1 bootstrap (1250 H4) + EMA200 warm-up.
+H4_TREND_BARS = 1500
 VSS3_LIVE_DEFAULTS = {
     "vss3_far_edge_sl": True,        # stop at the zone's far edge + VSS3 buffer (gold $2, US30/NAS 20 points)
     "vss3_width_clamp_atr": 1.0,     # order zone no wider than 1 x ATR(20)
@@ -351,6 +353,38 @@ class LebPrimeLiveService:
         column = "time" if "time" in frame.columns else "timestamp"
         return bool(pd.to_datetime(frame[column], utc=True).min() <= pd.Timestamp(last_closed))
 
+    def _refresh_h4_trend(self, context: LiveContext, now: datetime) -> None:
+        """Give the engine real closed H4 candles from MT5 for ``vss3_trend_filter`` (same source on every TF).
+
+        Fetched once per symbol and again only after a new H4 candle can have closed. On any failure the engine
+        keeps building H4 from its own candles (the previous behaviour) and the failure is logged."""
+        engine = context.engine
+        if not bool(engine.parameters.get("vss3_trend_filter", False)) or not hasattr(engine, "set_h4_bars"):
+            return
+        cache = self.__dict__.setdefault("_h4_trend_cache", {})
+        item = cache.get(context.logical_symbol)
+        now_ts = pd.Timestamp(now)
+        if item is None or now_ts >= item["next_refresh"]:
+            try:
+                bars = int(self._strategy_config().get("h4_trend_bars", H4_TREND_BARS))
+                frame = self._connector(context.logical_symbol).fetch_rates("H4", bars, min_rows=1)
+                column = "time" if "time" in frame.columns else "timestamp"
+                opens = pd.to_datetime(frame[column], utc=True)
+                closes_at = opens + pd.Timedelta(hours=4)
+                keep = closes_at <= now_ts            # closed H4 candles only
+                close_times = [int(value.timestamp()) for value in closes_at[keep]]
+                item = {"close_times": close_times, "closes": [float(v) for v in frame["close"][keep]],
+                        "next_refresh": (closes_at[keep].iloc[-1] + pd.Timedelta(hours=4)) if keep.any() else now_ts + pd.Timedelta(minutes=5),
+                        "engines": set()}
+                cache[context.logical_symbol] = item
+            except Exception as exc:
+                self._log("lebprime_h4_trend_fetch_failed", {"context": context.key, "error": str(exc)}, level="WARNING")
+                cache[context.logical_symbol] = {"close_times": [], "closes": [], "next_refresh": now_ts + pd.Timedelta(minutes=5), "engines": set()}
+                return
+        if id(engine) not in item["engines"] and item["close_times"]:
+            engine.set_h4_bars(item["close_times"], item["closes"])
+            item["engines"].add(id(engine))
+
     def _fetch_frame(self, context: LiveContext, now_utc: datetime) -> pd.DataFrame:
         connector = self._connector(context.logical_symbol)
         full = self._full_fetch_bars(context)
@@ -394,6 +428,7 @@ class LebPrimeLiveService:
         self.last_scan_bars = 0
         for context in self.contexts.values():
             try:
+                self._refresh_h4_trend(context, now)
                 frame = self._fetch_frame(context, now)
                 self.process_frame(
                     context.key,

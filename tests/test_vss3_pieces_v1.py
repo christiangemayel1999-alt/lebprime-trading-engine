@@ -503,3 +503,62 @@ def test_trend_filter_blocks_the_counter_trend_vss3_order():
     assert eng._vss3_extra_zone(False, 1900.0, 1899.0, bar, zone_type=VSS3_TYPE_B, zone_id="x-sell", source=bar, entry=1899.0, atr=1.0, metadata={}) is None
     z = eng._vss3_extra_zone(True, 1890.0, 1889.0, bar, zone_type=VSS3_TYPE_B, zone_id="x-buy", source=bar, entry=1890.0, atr=1.0, metadata={})
     assert z is not None and z.side == "DEMAND"
+
+
+# ------------------------------------------------------------------ trend filter from real H4 candles (MT5)
+
+def _h4(n: int, start: float, step: float, first_close: str = "2025-01-01T04:00:00+00:00") -> tuple[list[int], list[float]]:
+    t0 = int(pd.Timestamp(first_close).timestamp())
+    return [t0 + 14400 * i for i in range(n)], [start + step * i for i in range(n)]
+
+
+def test_h4_bars_set_the_trend_on_any_timeframe():
+    eng = _trend_engine([3000.0 - i * 0.01 for i in range(50)], tf="M1", minutes=1)   # 50 M1 candles: no H4 of its own
+    assert not eng._vss3_trend_ok(True) and not eng._vss3_trend_ok(False)
+    times, closes = _h4(300, 1000.0, 1.0, first_close="2024-11-01T04:00:00+00:00")   # rising H4, all closed before the M1 candles
+    eng.set_h4_bars(times, closes)
+    assert eng._vss3_trend_ok(True) and not eng._vss3_trend_ok(False)                 # H4 decides, not the falling M1 candles
+
+
+def test_h4_bars_use_only_h4_candles_closed_by_the_candle_close():
+    # H4 closes every 4 h from 2025-01-01 04:00; the 200th (EMA200 ready) closes 2025-02-03 04:00
+    times, closes = _h4(400, 1000.0, 1.0)
+    ready = pd.Timestamp(times[199], unit="s", tz="UTC")
+    eng = _engine("XAUUSD", vss3_trend_filter=True)
+    eng.timeframe = "M5"
+    eng.set_h4_bars(times, closes)
+    before = ready - pd.Timedelta(minutes=10)                                         # this M5 candle closes 03:55
+    eng._bars = [Candle(0, before.isoformat(), 1.0, 1.0, 1.0, 1.0)]
+    assert eng._vss3_trend_from_h4_bars(True) is None                                 # 199 H4 closed: not ready, fall back
+    eng._bars = [Candle(0, (ready - pd.Timedelta(minutes=5)).isoformat(), 1.0, 1.0, 1.0, 1.0)]   # closes exactly 04:00
+    assert eng._vss3_trend_from_h4_bars(True) is True
+
+
+def test_service_feeds_closed_h4_bars_and_falls_back_on_failure(tmp_path):
+    class H4Connector:
+        def __init__(self, fail: bool = False):
+            self.fail, self.calls = fail, 0
+
+        def fetch_rates(self, timeframe, bars, min_rows=1):
+            self.calls += 1
+            assert timeframe == "H4"
+            if self.fail:
+                raise RuntimeError("gateway down")
+            opens = pd.date_range("2026-09-01T00:00:00+00:00", periods=500, freq="4h")
+            return pd.DataFrame({"time": opens, "open": 1.0, "high": 1.0, "low": 1.0, "close": [1000.0 + i for i in range(500)]})
+
+    base = {"lebprime_v3_4_0": {"enabled": False, "execution_mode": "DRY", "symbols": ["XAUUSD"], "timeframes": ["M5"],
+                                "parameters": {"gold_buffer": 1.0, "vss3_trend_filter": True}, "rollover_guard": {"enabled": False}}}
+    service = LebPrimeLiveService(base, tmp_path / "h4.db", connector_factory=lambda mapping: None, risk_state={})
+    context = service.contexts["XAUUSD-M5"]
+    now = pd.Timestamp("2026-11-23T10:30:00+00:00").to_pydatetime()       # the H4 opened 08:00 is still forming
+    service.connectors["XAUUSD"] = H4Connector()
+    service._refresh_h4_trend(context, now)
+    ext = context.engine._vss3_h4_ext
+    assert ext["t"][-1] == int(pd.Timestamp("2026-11-23T08:00:00+00:00").timestamp())   # last closed H4 = 04:00-08:00
+    service._refresh_h4_trend(context, now)
+    assert service.connectors["XAUUSD"].calls == 1                         # cached until the next H4 can close
+    service2 = LebPrimeLiveService(base, tmp_path / "h4b.db", connector_factory=lambda mapping: None, risk_state={})
+    service2.connectors["XAUUSD"] = H4Connector(fail=True)
+    service2._refresh_h4_trend(service2.contexts["XAUUSD-M5"], now)
+    assert service2.contexts["XAUUSD-M5"].engine.__dict__.get("_vss3_h4_ext") is None
