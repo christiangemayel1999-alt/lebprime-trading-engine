@@ -1768,7 +1768,11 @@ class LebPrimeLiveService:
     # ------------------------------------------------------------------ total-risk cap / one order per price area
     def _risk_cap_config(self) -> dict[str, Any]:
         """``lebprime_v3_4_0.risk_cap``: {"enabled": true, "max_total_risk_pct": 15, "price_area_enabled": true,
-        "price_area_r": 1.0}. Defaults apply when the block is missing."""
+        "price_area_r": 1.0, "scope": "open"}. Defaults apply when the block is missing.
+        ``scope`` "open" (default since 15 Dec 2026): only OPEN positions count toward the cap - resting orders never
+        block a new order; a pending order that would take open risk past the cap if it filled now is cancelled
+        (and re-placed by the restore loop when room frees). "open_and_pending" = the PR 29 rule (every resting
+        order counts)."""
         cfg = self._strategy_config().get("risk_cap", {})
         cfg = cfg if isinstance(cfg, dict) else {}
         return {
@@ -1776,6 +1780,7 @@ class LebPrimeLiveService:
             "max_total_risk_pct": float(cfg.get("max_total_risk_pct", exposure_rules.DEFAULT_MAX_TOTAL_RISK_PCT)),
             "price_area_enabled": bool(cfg.get("price_area_enabled", True)),
             "price_area_r": float(cfg.get("price_area_r", exposure_rules.DEFAULT_PRICE_AREA_R)),
+            "scope": "open_and_pending" if str(cfg.get("scope", "open")).strip().lower() == "open_and_pending" else "open",
         }
 
     def _account_exposures(self) -> list[exposure_rules.Exposure]:
@@ -1823,17 +1828,20 @@ class LebPrimeLiveService:
         if cfg["enabled"]:
             new_risk = exposure_rules.stop_risk(side, float(entry), float(broker_stop), float(volume), exposure_rules.value_per_price(symbol_spec))
             balance = float(getattr(account, "balance", 0.0) or 0.0)
-            allowed, after, cap = exposure_rules.cap_allows(exposures, new_risk, balance, cfg["max_total_risk_pct"])
+            counted = exposure_rules.open_scope(exposures) if cfg["scope"] == "open" else exposures
+            allowed, after, cap = exposure_rules.cap_allows(counted, new_risk, balance, cfg["max_total_risk_pct"])
             if not allowed:
                 self._log("lebprime_risk_cap_blocked", {**base, "reason": "RISK_CAP", "new_risk": round(new_risk, 2), "total_after": round(after, 2),
                           "cap": round(cap, 2), "balance": balance, "max_total_risk_pct": cfg["max_total_risk_pct"],
-                          "open_positions": sum(1 for item in exposures if item.kind == "POSITION"), "pending_orders": sum(1 for item in exposures if item.kind == "PENDING")}, level="WARNING")
+                          "open_positions": sum(1 for item in exposures if item.kind == "POSITION"), "pending_orders": sum(1 for item in exposures if item.kind == "PENDING"),
+                          "scope": cfg["scope"]}, level="WARNING")
                 return "RISK_CAP"
         return None
 
     def _enforce_risk_cap(self, now: datetime) -> int:
-        """When the bot's open + pending risk is above the cap (orders placed before the cap existed, a restart, a
-        lower balance after losses), cancel pending orders furthest from price first until it is back under.
+        """Scope "open": cancel every pending order that would take open-position risk past the cap if it filled now.
+        Scope "open_and_pending": when open + pending risk is above the cap, cancel pending orders furthest from
+        price first until it is back under.
         Open positions are never touched. Cancelled zones are re-placed by the restore loop once there is room.
         Runs at most every RISK_CAP_CHECK_SECONDS (each check reads the broker book of every symbol)."""
         cfg = self._risk_cap_config()
@@ -1862,10 +1870,13 @@ class LebPrimeLiveService:
             return 0
         if balance <= 0:
             return 0
-        chosen = exposure_rules.cap_cancellations(exposures, balance, cfg["max_total_risk_pct"], lambda item: abs(item.price - mids.get(item.symbol, item.price)))
+        if cfg["scope"] == "open":
+            chosen = exposure_rules.pending_over_open_cap(exposures, balance, cfg["max_total_risk_pct"])
+        else:
+            chosen = exposure_rules.cap_cancellations(exposures, balance, cfg["max_total_risk_pct"], lambda item: abs(item.price - mids.get(item.symbol, item.price)))
         if not chosen:
             return 0
-        self._log("lebprime_risk_cap_exceeded", {"total_risk": round(exposure_rules.total_risk(exposures), 2), "cap": round(exposure_rules.cap_amount(balance, cfg["max_total_risk_pct"]), 2),
+        self._log("lebprime_risk_cap_exceeded", {"scope": cfg["scope"], "open_risk": round(exposure_rules.total_risk(exposure_rules.open_scope(exposures)), 2), "total_risk": round(exposure_rules.total_risk(exposures), 2), "cap": round(exposure_rules.cap_amount(balance, cfg["max_total_risk_pct"]), 2),
                   "balance": balance, "cancel_tickets": [item.ticket for item in chosen]}, level="WARNING")
         cancelled = 0
         by_ticket: dict[str, dict[str, Any]] = {}

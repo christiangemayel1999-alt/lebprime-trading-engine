@@ -136,7 +136,7 @@ def test_second_timeframe_order_in_the_same_area_is_skipped(tmp_path):
 
 
 def test_new_order_over_the_total_risk_cap_is_skipped_and_logged(tmp_path):
-    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 15, "price_area_enabled": False}, volume=20.0)
+    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 15, "price_area_enabled": False, "scope": "open_and_pending"}, volume=20.0)
     # each order: broker stop 3 price units beyond the entry x 20 lots x 1 money = 60; cap 15% of 1000 = 150
     zones = [_zone(f"XAU-1M-S-1214-Z{i}", "SUPPLY", "XAUUSD", "M1", 120 + 10 * i, 122 + 10 * i) for i in range(3)]
     rows = [_place(service, "XAUUSD-M1", zone) for zone in zones]
@@ -146,14 +146,14 @@ def test_new_order_over_the_total_risk_cap_is_skipped_and_logged(tmp_path):
 
 
 def test_risk_counts_every_symbol(tmp_path):
-    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 15, "price_area_enabled": False}, volume=20.0)
+    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 15, "price_area_enabled": False, "scope": "open_and_pending"}, volume=20.0)
     assert _place(service, "XAUUSD-M1", _zone("XAU-1M-S-1214-X", "SUPPLY", "XAUUSD", "M1", 120, 122))["broker_status"] == "PENDING"
     assert _place(service, "US30-M1", _zone("US30-1M-S-1214-X", "SUPPLY", "US30", "M1", 220, 222))["broker_status"] == "PENDING"
     assert _place(service, "NAS100-M1", _zone("NAS-1M-S-1214-X", "SUPPLY", "NAS100", "M1", 320, 322))["failure_reason"] == "RISK_CAP"
 
 
 def test_scan_cancels_furthest_pending_orders_when_over_cap_and_restores_them_later(tmp_path):
-    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 50, "price_area_enabled": False}, volume=20.0)
+    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 50, "price_area_enabled": False, "scope": "open_and_pending"}, volume=20.0)
     zones = [_zone(f"XAU-1M-S-1214-Z{i}", "SUPPLY", "XAUUSD", "M1", 120 + 10 * i, 122 + 10 * i) for i in range(4)]
     for zone in zones:
         assert _place(service, "XAUUSD-M1", zone)["broker_status"] == "PENDING"   # 4 x 60 = 240 <= 500
@@ -188,7 +188,7 @@ def test_defaults_are_on_with_15_percent(tmp_path):
     config = _config(enabled=True, mode="LIVE")
     config["lebprime_v3_4_0"].pop("risk_cap")
     service = LebPrimeLiveService(config, tmp_path / "live.db", connector_factory=lambda m: _BookConnector(m), risk_manager=_Risk(), risk_state={})
-    assert service._risk_cap_config() == {"enabled": True, "max_total_risk_pct": 15.0, "price_area_enabled": True, "price_area_r": 1.0}
+    assert service._risk_cap_config() == {"enabled": True, "max_total_risk_pct": 15.0, "price_area_enabled": True, "price_area_r": 1.0, "scope": "open"}
 
 
 def test_broker_unavailable_fails_closed(tmp_path):
@@ -198,3 +198,57 @@ def test_broker_unavailable_fails_closed(tmp_path):
     service._find_existing_broker_evidence = lambda *a, **k: None
     row = _place(service, "XAUUSD-M1", zone)
     assert row["broker_status"] == "BLOCKED_PRECHECK" and row["failure_reason"] == "EXPOSURE_UNAVAILABLE"
+
+
+
+# ---------------------------------------------------------------- scope "open" (default since 15 Dec): only open positions count
+def test_open_scope_helpers():
+    book = [_exp("POSITION", "SELL", 100, 160, ticket="P"),       # 60 open
+            _exp("PENDING", "SELL", 120, 150, ticket="small"),    # 30
+            _exp("PENDING", "SELL", 140, 210, ticket="big")]      # 70
+    assert [e.ticket for e in rules.open_scope(book)] == ["P"]
+    # cap 100: 60 open + 30 fits, 60 + 70 does not
+    assert [e.ticket for e in rules.pending_over_open_cap(book, balance=1000, max_total_risk_pct=10)] == ["big"]
+    assert rules.pending_over_open_cap(book, balance=1000, max_total_risk_pct=13) == []
+
+
+def test_resting_orders_never_block_a_new_order(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 15, "price_area_enabled": False}, volume=20.0)
+    # each order risks 60, cap 150: under the old rule the third was refused; now none are (no position is open)
+    zones = [_zone(f"XAU-1M-S-1214-O{i}", "SUPPLY", "XAUUSD", "M1", 120 + 10 * i, 122 + 10 * i) for i in range(5)]
+    rows = [_place(service, "XAUUSD-M1", zone) for zone in zones]
+    assert [row["broker_status"] for row in rows] == ["PENDING"] * 5
+    assert service._enforce_risk_cap(NOW) == 0          # no open risk: nothing to cancel
+
+
+def test_open_positions_count_and_a_too_big_new_order_is_refused(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 15, "price_area_enabled": False}, volume=20.0)
+    connector = connectors["XAUUSD"]
+    connector.positions.append(SimpleNamespace(ticket=7, identifier=7, type=1, price_open=120.0, sl=124.5, volume=20.0, magic=234000, comment="x", symbol="XAUUSD"))  # 90 open
+    row = _place(service, "XAUUSD-M1", _zone("XAU-1M-S-1214-P1", "SUPPLY", "XAUUSD", "M1", 140, 142))   # 90 + 60 = 150 <= cap
+    assert row["broker_status"] == "PENDING"
+    connector.positions[0].sl = 125.0                                                                     # 100 open: 160 > 150
+    row = _place(service, "XAUUSD-M1", _zone("XAU-1M-S-1214-P2", "SUPPLY", "XAUUSD", "M1", 150, 152))
+    assert row["failure_reason"] == "RISK_CAP"
+
+
+def test_scan_cancels_pending_orders_that_would_breach_the_cap_if_filled(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 15, "price_area_enabled": False}, volume=20.0)
+    connector = connectors["XAUUSD"]
+    zones = [_zone(f"XAU-1M-S-1214-Q{i}", "SUPPLY", "XAUUSD", "M1", 130 + 10 * i, 132 + 10 * i) for i in range(3)]
+    for zone in zones:
+        assert _place(service, "XAUUSD-M1", zone)["broker_status"] == "PENDING"
+    # two positions open (fills elsewhere): 100 open risk, each pending adds 60 -> all three would breach 150
+    connector.positions.append(SimpleNamespace(ticket=8, identifier=8, type=1, price_open=120.0, sl=125.0, volume=20.0, magic=234000, comment="y", symbol="XAUUSD"))
+    assert service._enforce_risk_cap(NOW) == 3
+    rows = [service.repository.broker_entry(z.engine_zone_id, 1) for z in zones]
+    assert all(row["broker_status"] == "CANCELLED" and row["failure_reason"] == f"{WINDOW_CANCEL_PREFIX}RISK_CAP" for row in rows)
+    assert all(service._window_restorable(row) for row in rows)       # re-placed once the position frees room
+    assert connector.positions and len(connector.canceled) == 3        # the position itself is never touched
+
+
+def test_trailed_position_frees_its_risk(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 15, "price_area_enabled": False}, volume=20.0)
+    connectors["XAUUSD"].positions.append(SimpleNamespace(ticket=9, identifier=9, type=1, price_open=120.0, sl=119.0, volume=20.0, magic=234000, comment="z", symbol="XAUUSD"))
+    rows = [_place(service, "XAUUSD-M1", _zone(f"XAU-1M-S-1214-T{i}", "SUPPLY", "XAUUSD", "M1", 130 + 10 * i, 132 + 10 * i)) for i in range(2)]
+    assert [row["broker_status"] for row in rows] == ["PENDING", "PENDING"]     # stop past entry: 0 open risk
