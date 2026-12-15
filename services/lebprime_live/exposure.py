@@ -80,6 +80,20 @@ def cap_allows(exposures: Iterable[Exposure], new_risk: float, balance: float, m
     return after <= cap + 1e-9, after, cap
 
 
+def open_scope(exposures: Iterable[Exposure]) -> list[Exposure]:
+    """Only open positions: resting orders do not use up the cap (scope "open")."""
+    return [item for item in exposures if item.kind == "POSITION"]
+
+
+def pending_over_open_cap(exposures: Iterable[Exposure], balance: float, max_total_risk_pct: float) -> list[Exposure]:
+    """Pending orders that would take OPEN risk past the cap if they filled now (each judged alone against the
+    open positions), so they must not stay at the broker. Open positions are never chosen."""
+    items = list(exposures)
+    cap = cap_amount(balance, max_total_risk_pct)
+    open_risk = total_risk(open_scope(items))
+    return [item for item in items if item.kind == "PENDING" and item.risk > 0 and open_risk + item.risk > cap + 1e-9]
+
+
 def cap_cancellations(exposures: Iterable[Exposure], balance: float, max_total_risk_pct: float, distance: Callable[[Exposure], float]) -> list[Exposure]:
     """Pending orders to cancel, furthest from price first, until the total risk is back within the cap.
 
