@@ -79,6 +79,12 @@ INCREMENTAL_OVERLAP_BARS = 3
 # against the live bid/ask this often, between scans and between contexts of a scan.
 STOP_MANAGER_INTERVAL_SECONDS = 1.5
 STOP_MANAGER_MAX_BACKOFF_SECONDS = 30.0
+# Profit lock (Christian, 8 Dec 2026: a trade that was in profit must never close at a loss and must not give back
+# most of its peak). Once a position has been +trigger_r in profit, its broker SL is kept at keep_fraction of the
+# best profit seen, measured from the broker fill and checked against the live bid/ask every ~1.5 s, independently
+# of the engine's candle-close trail. Config: lebprime_v3_4_0.profit_lock {enabled, trigger_r, keep_fraction, min_step_r}.
+PROFIT_LOCK_DEFAULTS = {"enabled": True, "trigger_r": 0.5, "keep_fraction": 0.7, "min_step_r": 0.05}
+PROFIT_LOCK_COMMENT = "LP340-LOCK"
 
 
 # Engine events that end a trade (the bot closes whatever is still open at the broker).
@@ -173,6 +179,9 @@ class LebPrimeLiveService:
         # Position ticket -> the engine stop the broker does not hold yet (see manage_stops).
         self._pending_stops: dict[str, dict[str, Any]] = {}
         self._last_stop_check = 0.0
+        # Position ticket -> {"risk", "fill", "side", "peak_r"} for the profit lock (see manage_profit_lock).
+        self._lock_state: dict[str, dict[str, Any]] = {}
+        self._last_lock_check = 0.0
         self.last_scan_seconds: float | None = None
         self.last_scan_bars = 0
         self._build_contexts()
@@ -2118,13 +2127,14 @@ class LebPrimeLiveService:
         broker holds is the broker's job. Each retry closes at market if price has traded through the engine
         stop, sends the engine stop if the broker accepts it now, or tightens the clamped stop as price moves
         away. The trail itself is unchanged: it still only moves on candle closes in the engine."""
+        lock_actions = self._run_profit_lock_safely(force=force)
         if not self._pending_stops or not self.started or not self.live_requested:
-            return []
+            return lock_actions
         clock = time.monotonic()
         if not force and clock - self._last_stop_check < STOP_MANAGER_INTERVAL_SECONDS:
-            return []
+            return lock_actions
         self._last_stop_check = clock
-        actions: list[dict[str, Any]] = []
+        actions: list[dict[str, Any]] = list(lock_actions)
         symbols = sorted({item["logical_symbol"] for item in self._pending_stops.values()})
         for logical_symbol in symbols:
             due = {ticket: item for ticket, item in self._pending_stops.items()
@@ -2156,6 +2166,120 @@ class LebPrimeLiveService:
                 delay = STOP_MANAGER_INTERVAL_SECONDS if not failures else min(STOP_MANAGER_MAX_BACKOFF_SECONDS, STOP_MANAGER_INTERVAL_SECONDS * 2 ** failures)
                 item.update({"failures": failures, "next_try": clock + delay})
         return actions
+
+    def _profit_lock_config(self) -> dict[str, Any]:
+        configured = self._strategy_config().get("profit_lock", {})
+        merged = {**PROFIT_LOCK_DEFAULTS, **(configured if isinstance(configured, dict) else {})}
+        return {"enabled": bool(merged["enabled"]), "trigger_r": float(merged["trigger_r"]),
+                "keep_fraction": float(merged["keep_fraction"]), "min_step_r": float(merged["min_step_r"])}
+
+    def _run_profit_lock_safely(self, *, force: bool = False) -> list[dict[str, Any]]:
+        try:
+            return self.manage_profit_lock(force=force)
+        except Exception as exc:
+            self._log("lebprime_profit_lock_failed", {"error": str(exc)}, level="ERROR")
+            return []
+
+    def manage_profit_lock(self, *, force: bool = False) -> list[dict[str, Any]]:
+        """Lock keep_fraction of the best profit of every open bot position once it has reached +trigger_r.
+
+        Runs with the stop manager (~every 1.5 s), from the broker side: risk = |broker fill - original zone SL|,
+        peak = best bid (BUY) / ask (SELL) seen since the fill. The new stop only ever tightens, goes through
+        _apply_protective_stop (price already through it -> close at market; too close -> clamped and retried by
+        the stop manager) and is sent only when it improves the broker SL by at least min_step_r."""
+        settings = self._profit_lock_config()
+        if not settings["enabled"] or not self.started or not self.live_requested:
+            return []
+        clock = time.monotonic()
+        if not force and clock - self._last_lock_check < STOP_MANAGER_INTERVAL_SECONDS:
+            return []
+        self._last_lock_check = clock
+        actions: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for logical_symbol in self._selected_symbols():
+            entries = self.repository.broker_entries_for_symbol(logical_symbol, ("PLACING", "PENDING", "ORDER_HISTORY", "FILLED"))
+            if not entries and not any(item.get("logical_symbol") == logical_symbol for item in self._lock_state.values()):
+                continue
+            connector = self._connector(logical_symbol)
+            try:
+                positions = connector.get_bot_positions() if hasattr(connector, "get_bot_positions") else []
+                tick = connector.get_tick() if hasattr(connector, "get_tick") else None
+            except Exception as exc:
+                self._log("lebprime_profit_lock_failed", {"symbol": logical_symbol, "error": str(exc)}, level="ERROR")
+                continue
+            for position in positions or []:
+                ticket = str(self._item_value(position, "ticket", "") or "")
+                if not ticket:
+                    continue
+                seen.add(ticket)
+                action = self._profit_lock_position(connector, logical_symbol, position, tick, entries, settings)
+                if action is not None:
+                    actions.append(action)
+            for ticket in [key for key, item in self._lock_state.items() if item.get("logical_symbol") == logical_symbol and key not in seen]:
+                self._lock_state.pop(ticket, None)   # position closed
+        return actions
+
+    def _lock_entry_for(self, position: Any, entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+        ids = {str(self._item_value(position, name, "") or "") for name in ("ticket", "identifier")} - {""}
+        comment = str(self._item_value(position, "comment", "") or "")
+        for entry in entries:
+            if {str(entry.get("mt5_order_ticket") or ""), str(entry.get("mt5_position_ticket") or "")} & ids:
+                return entry
+        if comment:
+            return next((entry for entry in entries if str(entry.get("comment") or "") == comment), None)
+        return None
+
+    def _profit_lock_position(self, connector: Any, logical_symbol: str, position: Any, tick: Any, entries: list[dict[str, Any]], settings: dict[str, Any]) -> dict[str, Any] | None:
+        ticket = str(self._item_value(position, "ticket", "") or "")
+        state = self._lock_state.get(ticket)
+        if state is None:
+            entry = self._lock_entry_for(position, entries)
+            if entry is None:
+                # a stale row (CLOSED / CANCELLED) must not hide a live position: the broker is the truth
+                entry = self._lock_entry_for(position, self.repository.broker_entries_for_symbol(logical_symbol, ("CANCELLED", "CLOSED")))
+            if entry is None or not float(entry.get("sl") or 0.0):
+                # without the original zone stop R cannot be measured (the broker SL may already be trailed)
+                self._lock_state[ticket] = {"logical_symbol": logical_symbol, "unmanaged": True}
+                self._log("lebprime_profit_lock_skipped", {"symbol": logical_symbol, "ticket": ticket, "reason": "NO_ORIGINAL_STOP"}, level="WARNING")
+                return None
+            position_type = self._item_value(position, "type", None)
+            if position_type is not None:
+                side = "BUY" if int(position_type) == 0 else "SELL"
+            else:
+                side = "BUY" if str(entry.get("side", "")).upper() in {"BUY", "LONG"} else "SELL"
+            fill = float(self._item_value(position, "price_open", 0.0) or 0.0) or float(entry.get("normalized_price") or entry.get("entry_price") or 0.0)
+            original_sl = float(entry["sl"])
+            direction = 1.0 if side == "BUY" else -1.0
+            risk = (fill - original_sl) * direction
+            if fill <= 0 or original_sl <= 0 or risk <= 0:
+                return None   # no usable original stop: nothing to measure R against
+            state = {"logical_symbol": logical_symbol, "side": side, "fill": fill, "risk": risk, "peak_r": 0.0,
+                     "zone_id": entry.get("zone_id"), "context_key": entry.get("context_key")}
+            self._lock_state[ticket] = state
+        if state.get("unmanaged"):
+            return None
+        side, fill, risk = state["side"], state["fill"], state["risk"]
+        direction = 1.0 if side == "BUY" else -1.0
+        prices = [float(self._item_value(position, "price_current", 0.0) or 0.0)]
+        if tick is not None:
+            prices.append(float(self._item_value(tick, "bid" if side == "BUY" else "ask", 0.0) or 0.0))
+        prices = [price for price in prices if price > 0]
+        if prices:
+            best = max(prices) if side == "BUY" else min(prices)
+            state["peak_r"] = max(state["peak_r"], (best - fill) * direction / risk)
+        if state["peak_r"] < settings["trigger_r"]:
+            return None
+        level = fill + direction * settings["keep_fraction"] * state["peak_r"] * risk
+        current_sl = float(self._item_value(position, "sl", 0.0) or 0.0)
+        if current_sl and (level - current_sl) * direction < settings["min_step_r"] * risk:
+            return None
+        action = self._apply_protective_stop(connector, position, side, level, comment=PROFIT_LOCK_COMMENT)
+        action.update({"source": "profit_lock", "zone_id": state.get("zone_id"), "peak_r": round(state["peak_r"], 3), "lock_r": round(settings["keep_fraction"] * state["peak_r"], 3)})
+        context = self.contexts.get(str(state.get("context_key") or ""))
+        if context is not None and action.get("action") != "move_stop_skipped":
+            self._track_pending_stop(context, str(state.get("zone_id") or ""), position, side, level, PROFIT_LOCK_COMMENT, action)
+        self._log("lebprime_profit_lock", {"symbol": logical_symbol, **action}, level="INFO" if action.get("ok", True) else "ERROR")
+        return action
 
     @staticmethod
     def _offset(connector: Any) -> int:
