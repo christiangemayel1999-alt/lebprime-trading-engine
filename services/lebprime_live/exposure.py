@@ -94,6 +94,45 @@ def pending_over_open_cap(exposures: Iterable[Exposure], balance: float, max_tot
     return [item for item in items if item.kind == "PENDING" and item.risk > 0 and open_risk + item.risk > cap + 1e-9]
 
 
+def side_count_excess(exposures: Iterable[Exposure], max_per_side: int, distance: Callable[[Exposure], float]) -> list[Exposure]:
+    """Pending orders beyond ``max_per_side`` orders + positions on one symbol and side, furthest from price first.
+
+    Open positions always keep their slot; the pending orders closest to price keep the remaining slots."""
+    if max_per_side <= 0:
+        return []
+    groups: dict[tuple[str, str], list[Exposure]] = {}
+    for item in exposures:
+        groups.setdefault((item.symbol, item.side), []).append(item)
+    chosen: list[Exposure] = []
+    for items in groups.values():
+        positions = [item for item in items if item.kind == "POSITION"]
+        pending = sorted((item for item in items if item.kind == "PENDING"), key=distance)
+        keep = max(0, max_per_side - len(positions))
+        chosen.extend(pending[keep:])
+    return chosen
+
+
+def side_count(exposures: Iterable[Exposure], symbol: str, side: str, ignore_comments: Iterable[str] = ()) -> int:
+    ignored = set(ignore_comments)
+    return sum(1 for item in exposures if item.symbol == symbol and item.side == side and item.comment not in ignored)
+
+
+def pending_risk_excess(exposures: Iterable[Exposure], balance: float, max_pending_risk_pct: float, distance: Callable[[Exposure], float]) -> list[Exposure]:
+    """Pending orders to cancel, furthest from price first, until the resting-order risk is within its ceiling."""
+    if max_pending_risk_pct <= 0:
+        return []
+    pending = [item for item in exposures if item.kind == "PENDING" and item.risk > 0]
+    cap = cap_amount(balance, max_pending_risk_pct)
+    total = total_risk(pending)
+    chosen: list[Exposure] = []
+    for item in sorted(pending, key=distance, reverse=True):
+        if total <= cap + 1e-9:
+            break
+        chosen.append(item)
+        total -= item.risk
+    return chosen
+
+
 def cap_cancellations(exposures: Iterable[Exposure], balance: float, max_total_risk_pct: float, distance: Callable[[Exposure], float]) -> list[Exposure]:
     """Pending orders to cancel, furthest from price first, until the total risk is back within the cap.
 
@@ -113,12 +152,15 @@ def cap_cancellations(exposures: Iterable[Exposure], balance: float, max_total_r
     return chosen
 
 
-def price_area_conflict(symbol: str, side: str, entry: float, width: float, exposures: Iterable[Exposure], ignore_comments: Iterable[str] = ()) -> Exposure | None:
+def price_area_conflict(symbol: str, side: str, entry: float, width: float, exposures: Iterable[Exposure], ignore_comments: Iterable[str] = (),
+                        other_width: Callable[[Exposure], float] | None = None) -> Exposure | None:
     """The bot's pending order or open position on the same symbol and side whose entry is within ``width`` of
     ``entry`` (the nearest one), or None. Orders of the same zone (``ignore_comments``, e.g. its Entry 2) do not
-    count. ``width`` <= 0 disables the rule."""
+    count. ``width`` <= 0 disables the rule. ``other_width`` (optional) gives each existing order its own area
+    too; the larger of the two widths then applies (a small M1 zone cannot sit inside an H1 order's area)."""
     if width <= 0:
         return None
     ignored = set(ignore_comments)
-    near = [item for item in exposures if item.symbol == symbol and item.side == side and item.comment not in ignored and abs(item.price - entry) <= width + 1e-12]
+    near = [item for item in exposures if item.symbol == symbol and item.side == side and item.comment not in ignored
+            and abs(item.price - entry) <= max(width, other_width(item) if other_width else 0.0) + 1e-12]
     return min(near, key=lambda item: abs(item.price - entry)) if near else None

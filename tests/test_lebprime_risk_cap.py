@@ -188,7 +188,8 @@ def test_defaults_are_on_with_15_percent(tmp_path):
     config = _config(enabled=True, mode="LIVE")
     config["lebprime_v3_4_0"].pop("risk_cap")
     service = LebPrimeLiveService(config, tmp_path / "live.db", connector_factory=lambda m: _BookConnector(m), risk_manager=_Risk(), risk_state={})
-    assert service._risk_cap_config() == {"enabled": True, "max_total_risk_pct": 15.0, "price_area_enabled": True, "price_area_r": 1.0, "scope": "open"}
+    assert service._risk_cap_config() == {"enabled": True, "max_total_risk_pct": 15.0, "price_area_enabled": True, "price_area_r": 1.0, "scope": "open",
+                                           "max_orders_per_side": 0, "price_area_mode": "own", "max_pending_risk_pct": 0.0}
 
 
 def test_broker_unavailable_fails_closed(tmp_path):
@@ -252,3 +253,72 @@ def test_trailed_position_frees_its_risk(tmp_path):
     connectors["XAUUSD"].positions.append(SimpleNamespace(ticket=9, identifier=9, type=1, price_open=120.0, sl=119.0, volume=20.0, magic=234000, comment="z", symbol="XAUUSD"))
     rows = [_place(service, "XAUUSD-M1", _zone(f"XAU-1M-S-1214-T{i}", "SUPPLY", "XAUUSD", "M1", 130 + 10 * i, 132 + 10 * i)) for i in range(2)]
     assert [row["broker_status"] for row in rows] == ["PENDING", "PENDING"]     # stop past entry: 0 open risk
+
+
+# ---------------------------------------------------------------- anti-stacking (16 Dec 2026)
+def test_stacking_helpers():
+    book = [_exp("POSITION", "SELL", 100, 110, ticket="P"),
+            _exp("PENDING", "SELL", 105, 115, ticket="near"), _exp("PENDING", "SELL", 130, 140, ticket="far"),
+            _exp("PENDING", "SELL", 120, 130, ticket="mid"), _exp("PENDING", "BUY", 90, 80, ticket="buy")]
+    dist = lambda e: abs(e.price - 100)
+    # 2 per side: the position keeps a slot, the nearest sell keeps the other
+    assert sorted(e.ticket for e in rules.side_count_excess(book, 2, dist)) == ["far", "mid"]
+    assert rules.side_count_excess(book, 0, dist) == []
+    assert rules.side_count(book, "US30", "SELL") == 4 and rules.side_count(book, "US30", "SELL", {""}) == 0
+    # pending risk 10 x 4 = 40; ceiling 2.5% of 1000 = 25 -> cancel the two furthest
+    assert [e.ticket for e in rules.pending_risk_excess(book, 1000, 2.5, dist)] == ["far", "mid"]
+    assert rules.pending_risk_excess(book, 1000, 0, dist) == []
+    # an existing wide order's own area also counts
+    wide = [_exp("PENDING", "SELL", 130, 141, ticket="H1")]
+    assert rules.price_area_conflict("US30", "SELL", 125, 3, wide) is None
+    assert rules.price_area_conflict("US30", "SELL", 125, 3, wide, other_width=lambda e: abs(e.price - e.sl)).ticket == "H1"
+
+
+def test_max_orders_per_side_refuses_a_ladder(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": False, "price_area_enabled": False, "max_orders_per_side": 2})
+    rows = [_place(service, "XAUUSD-M1", _zone(f"XAU-1M-S-1214-L{i}", "SUPPLY", "XAUUSD", "M1", 120 + 10 * i, 122 + 10 * i)) for i in range(3)]
+    assert [row["broker_status"] for row in rows] == ["PENDING", "PENDING", "BLOCKED_PRECHECK"]
+    assert rows[2]["failure_reason"] == "SIDE_LIMIT" and service._window_restorable(rows[2])
+    assert _place(service, "XAUUSD-M1", _zone("XAU-1M-B-1214-L9", "DEMAND", "XAUUSD", "M1", 100, 102))["broker_status"] == "PENDING"
+
+
+def test_price_area_max_mode_keeps_small_zones_out_of_a_big_zones_area(tmp_path):
+    for mode, expected in (("own", "PENDING"), ("max", "BLOCKED_PRECHECK")):
+        service, connectors = _live(tmp_path / mode, {"enabled": False, "price_area_enabled": True, "price_area_mode": mode})
+        big = _place(service, "XAUUSD-M15", _zone("XAU-15M-S-1214-BIG", "SUPPLY", "XAUUSD", "M15", 130, 140))
+        assert big["broker_status"] == "PENDING"
+        small = _place(service, "XAUUSD-M1", _zone("XAU-1M-S-1214-SMALL", "SUPPLY", "XAUUSD", "M1", 125, 127))
+        assert small["broker_status"] == expected, mode
+
+
+def test_pending_risk_ceiling_refuses_new_orders(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": False, "price_area_enabled": False, "max_pending_risk_pct": 15}, volume=20.0)
+    rows = [_place(service, "XAUUSD-M1", _zone(f"XAU-1M-S-1214-R{i}", "SUPPLY", "XAUUSD", "M1", 120 + 10 * i, 122 + 10 * i)) for i in range(3)]
+    assert [row["broker_status"] for row in rows] == ["PENDING", "PENDING", "BLOCKED_PRECHECK"]   # 60 + 60 + 60 > 150
+    assert rows[2]["failure_reason"] == "PENDING_RISK_CAP"
+
+
+def test_scan_trims_a_ladder_to_the_side_limit_and_keeps_the_nearest(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": True, "max_total_risk_pct": 100, "price_area_enabled": False})
+    zones = [_zone(f"XAU-1M-S-1214-T{i}", "SUPPLY", "XAUUSD", "M1", 120 + 10 * i, 122 + 10 * i) for i in range(4)]
+    for zone in zones:
+        assert _place(service, "XAUUSD-M1", zone)["broker_status"] == "PENDING"
+    service.config["lebprime_v3_4_0"]["risk_cap"]["max_orders_per_side"] = 2
+    assert service._enforce_risk_cap(NOW) == 2
+    rows = [service.repository.broker_entry(z.engine_zone_id, 1) for z in zones]
+    assert [row["broker_status"] for row in rows] == ["PENDING", "PENDING", "CANCELLED", "CANCELLED"]
+    assert rows[3]["failure_reason"] == f"{WINDOW_CANCEL_PREFIX}SIDE_LIMIT" and service._window_restorable(rows[3])
+
+
+def test_loss_limit_pulls_resting_orders_only_when_switched_on(tmp_path):
+    for flag, expected in ((False, "PENDING"), (True, "CANCELLED")):
+        service, connectors = _live(tmp_path / str(flag), {"enabled": False, "price_area_enabled": False})
+        service.config["lebprime_v3_4_0"]["risk_limits"] = {"cancel_pending_when_blocked": flag}
+        row = _place(service, "XAUUSD-M1", _zone("XAU-1M-S-1214-G", "SUPPLY", "XAUUSD", "M1", 120, 122))
+        assert row["broker_status"] == "PENDING"
+        service.risk_guard = {"blocked": True, "reasons": ["DAILY_LOSS_LIMIT"]}
+        service._apply_order_window_guards(NOW)
+        row = service.repository.broker_entry("XAU-1M-S-1214-G", 1)
+        assert row["broker_status"] == expected, flag
+        if flag:
+            assert row["failure_reason"] == f"{WINDOW_CANCEL_PREFIX}RISK_GUARD" and service._window_restorable(row)
