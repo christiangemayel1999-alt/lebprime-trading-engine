@@ -1,0 +1,16 @@
+{
+  "_comment": "V1 controlled-test risk settings (20 Dec 2026). NOT read by the bot from here: merge these two blocks into lebprime_v3_4_0 of the live /opt/lebprime/app/config.json only with Christian's OK, then reload. Live today runs daily_loss_pct 15 and none of the switches below.",
+  "lebprime_v3_4_0": {
+    "risk_limits": {
+      "daily_loss_pct": 6.0,
+      "weekly_loss_pct": 12.0,
+      "max_consecutive_losses": 6,
+      "loss_streak_pause_minutes": 120,
+      "cancel_pending_when_blocked": true
+    },
+    "risk_cap": {
+      "max_pending_risk_pct": 30,
+      "pending_make_room": true
+    }
+  }
+}

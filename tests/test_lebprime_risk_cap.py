@@ -188,7 +188,7 @@ def test_defaults_are_on_with_15_percent(tmp_path):
     config = _config(enabled=True, mode="LIVE")
     config["lebprime_v3_4_0"].pop("risk_cap")
     service = LebPrimeLiveService(config, tmp_path / "live.db", connector_factory=lambda m: _BookConnector(m), risk_manager=_Risk(), risk_state={})
-    assert service._risk_cap_config() == {"enabled": True, "max_total_risk_pct": 15.0, "price_area_enabled": True, "price_area_r": 1.0, "scope": "open",
+    assert service._risk_cap_config() == {"enabled": True, "max_total_risk_pct": 15.0, "price_area_enabled": True, "price_area_r": 1.0, "scope": "open", "pending_make_room": True,
                                            "max_orders_per_side": 0, "price_area_mode": "own", "max_pending_risk_pct": 0.0}
 
 
@@ -322,3 +322,49 @@ def test_loss_limit_pulls_resting_orders_only_when_switched_on(tmp_path):
         assert row["broker_status"] == expected, flag
         if flag:
             assert row["failure_reason"] == f"{WINDOW_CANCEL_PREFIX}RISK_GUARD" and service._window_restorable(row)
+
+
+# ---------------------------------------------------------------- resting-risk ceiling that does not freeze (20 Dec 2026)
+def test_distance_r_and_make_room_helpers():
+    near = _exp("PENDING", "SELL", 105, 115, ticket="near")     # 0.5 stop-widths from 100
+    far = _exp("PENDING", "SELL", 130, 140, ticket="far")       # 3.0
+    mid = _exp("PENDING", "SELL", 120, 130, ticket="mid")       # 2.0
+    assert rules.distance_r(far, 100) == pytest.approx(3.0) and rules.distance_r(far, None) == 0.0
+    dist = lambda e: rules.distance_r(e, 100)
+    book = [near, far, mid]                                     # 30 resting, ceiling 3% of 1000 = 30
+    assert rules.pending_make_room(book, 0, 1.0, 1000, 3, dist) == []
+    # a new order 1.0 stop-widths away needs 10 -> the furthest order gives way, nearer ones stay
+    assert [e.ticket for e in rules.pending_make_room(book, 10, 1.0, 1000, 3, dist)] == ["far"]
+    assert [e.ticket for e in rules.pending_make_room(book, 20, 1.0, 1000, 3, dist)] == ["far", "mid"]
+    # a new order further away than everything resting cannot push nearer orders out
+    assert rules.pending_make_room(book, 10, 5.0, 1000, 3, dist) is None
+    assert rules.pending_make_room(book, 40, 0.0, 1000, 3, dist) is None
+
+
+def test_near_new_order_replaces_a_stale_far_one_instead_of_freezing(tmp_path):
+    for make_room, expected in ((False, ["PENDING", "PENDING", "BLOCKED_PRECHECK"]), (True, ["PENDING", "CANCELLED", "PENDING"])):
+        service, connectors = _live(tmp_path / str(make_room), {"enabled": False, "price_area_enabled": False, "max_pending_risk_pct": 12,
+                                                               "pending_make_room": make_room}, volume=20.0)
+        connectors["XAUUSD"].tick = SimpleNamespace(bid=99.99, ask=100.01)
+        stale_near = _place(service, "XAUUSD-M1", _zone("XAU-1M-S-1214-N1", "SUPPLY", "XAUUSD", "M1", 104, 106))   # 1.3 stop-widths away, risk 60
+        stale_far = _place(service, "XAUUSD-M1", _zone("XAU-1M-S-1214-F1", "SUPPLY", "XAUUSD", "M1", 150, 152))    # far, 60 risk
+        new = _place(service, "XAUUSD-M1", _zone("XAU-1M-S-1214-N2", "SUPPLY", "XAUUSD", "M1", 110, 112))          # nearer than F1
+        rows = [service.repository.broker_entry(z, 1) for z in ("XAU-1M-S-1214-N1", "XAU-1M-S-1214-F1", "XAU-1M-S-1214-N2")]
+        assert [row["broker_status"] for row in rows] == expected, make_room
+        if make_room:
+            assert rows[1]["failure_reason"] == f"{WINDOW_CANCEL_PREFIX}PENDING_RISK_CAP" and service._window_restorable(rows[1])
+
+
+def test_scan_trims_resting_risk_by_stop_widths_across_symbols(tmp_path):
+    service, connectors = _live(tmp_path, {"enabled": False, "price_area_enabled": False})
+    connectors["XAUUSD"].tick = SimpleNamespace(bid=99.99, ask=100.01)
+    gold_far = _place(service, "XAUUSD-M1", _zone("XAU-1M-S-1214-GF", "SUPPLY", "XAUUSD", "M1", 130, 132))   # 30 price, 10 widths
+    us30_key = next(key for key in service.contexts if key.startswith("US30"))
+    connectors["US30"].tick = SimpleNamespace(bid=99.99, ask=100.01)
+    connectors["US30"].next_ticket = 5001   # MT5 tickets are unique per account
+    us30_near = _place(service, us30_key, _zone("US30-1M-S-1214-UN", "SUPPLY", "US30", us30_key.split("-")[1], 140, 180))  # 40 price, ~1 width
+    assert gold_far["broker_status"] == "PENDING" and us30_near["broker_status"] == "PENDING"
+    service.config["lebprime_v3_4_0"]["risk_cap"]["max_pending_risk_pct"] = 4.3   # 3 + 41 resting > 43 -> one must go
+    service._enforce_risk_cap(NOW)
+    assert service.repository.broker_entry("XAU-1M-S-1214-GF", 1)["broker_status"] == "CANCELLED"   # further in stop-widths
+    assert service.repository.broker_entry("US30-1M-S-1214-UN", 1)["broker_status"] == "PENDING"     # although further in raw price

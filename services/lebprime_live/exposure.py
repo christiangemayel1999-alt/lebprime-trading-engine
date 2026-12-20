@@ -133,6 +133,36 @@ def pending_risk_excess(exposures: Iterable[Exposure], balance: float, max_pendi
     return chosen
 
 
+def distance_r(item: Exposure, mid: float | None) -> float:
+    """How far a pending order rests from the current price, in its own broker-stop distances (comparable across
+    symbols: 3.0 = price must travel three stop-widths to fill it). Unknown price or stop -> 0 (treated as near)."""
+    if mid is None or not item.sl:
+        return 0.0
+    width = abs(item.price - item.sl)
+    return abs(item.price - mid) / width if width > 0 else 0.0
+
+
+def pending_make_room(exposures: Iterable[Exposure], new_risk: float, new_distance_r: float, balance: float, max_pending_risk_pct: float,
+                      distance: Callable[[Exposure], float]) -> list[Exposure] | None:
+    """Resting orders to cancel so a NEW order fits under the resting-risk ceiling, or None when it cannot fit.
+
+    Only orders resting further from price than the new one (``distance``, in stop-widths) may give way, furthest
+    first, so the book keeps the orders most likely to fill instead of freezing on stale far ones (the PR 29 freeze
+    of 15 Dec 2026). Returns [] when the new order already fits."""
+    pending = [item for item in exposures if item.kind == "PENDING" and item.risk > 0]
+    cap = cap_amount(balance, max_pending_risk_pct)
+    total = total_risk(pending)
+    if total + new_risk <= cap + 1e-9:
+        return []
+    chosen: list[Exposure] = []
+    for item in sorted((item for item in pending if distance(item) > new_distance_r + 1e-9), key=distance, reverse=True):
+        chosen.append(item)
+        total -= item.risk
+        if total + new_risk <= cap + 1e-9:
+            return chosen
+    return None
+
+
 def cap_cancellations(exposures: Iterable[Exposure], balance: float, max_total_risk_pct: float, distance: Callable[[Exposure], float]) -> list[Exposure]:
     """Pending orders to cancel, furthest from price first, until the total risk is back within the cap.
 
