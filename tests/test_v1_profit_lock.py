@@ -14,8 +14,8 @@ from tests.test_lebprime_fast_polling import _stop_setup
 
 def _setup(tmp_path, *, side="DEMAND", bid=102.5, **lock):
     service, context, zone, connector = _stop_setup(tmp_path, side=side, bid=bid, profit_lock=True)
-    if lock:
-        service.config["lebprime_v3_4_0"]["profit_lock"] = {"enabled": True, **lock}
+    # the 13 Dec rule (keep 70% of the peak from +0.5R) unless a test sets its own
+    service.config["lebprime_v3_4_0"]["profit_lock"] = {"enabled": True, "trigger_r": 0.5, "keep_fraction": 0.7, "floor_r": 0.0, **lock}
     connector.positions[0].price_open = zone.entry1
     return service, zone, connector
 
@@ -69,7 +69,7 @@ def test_lock_can_be_switched_off_and_tuned(tmp_path):
     service, zone, connector = _setup(tmp_path, enabled=False)
     _price(service, connector, 105.0)
     assert connector.modified == []
-    service.config["lebprime_v3_4_0"]["profit_lock"] = {"enabled": True, "trigger_r": 1.0, "keep_fraction": 0.5}
+    service.config["lebprime_v3_4_0"]["profit_lock"] = {"enabled": True, "trigger_r": 1.0, "keep_fraction": 0.5, "floor_r": 0.0}
     _price(service, connector, 104.5)              # +0.83R < 1R trigger (peak 1.0R seen while off is not kept)
     assert connector.modified == []
     _price(service, connector, 105.3)              # +1.1R -> lock 0.55R = 103.65
@@ -91,3 +91,20 @@ def test_closed_position_state_is_dropped(tmp_path):
     connector.positions.clear()
     _price(service, connector, 104.0)
     assert service._lock_state == {}
+
+
+def test_instant_break_even_at_plus_1r(tmp_path):
+    # Christian, 23 Dec 2026: a trade in profit must not close red, and no candle close is awaited.
+    service, zone, connector = _setup(tmp_path, trigger_r=1.0, keep_fraction=0.0, floor_r=0.1)
+    _price(service, connector, 104.9)              # +0.97R: not yet
+    assert connector.modified == []
+    _price(service, connector, 105.0)              # +1.0R -> entry + 0.1R = 102.30
+    assert connector.modified == [("3001", 102.3, "LP340-LOCK")]
+    _price(service, connector, 107.0)              # higher peak: break-even only (keep_fraction 0), the trail does the rest
+    assert len(connector.modified) == 1
+
+
+def test_default_is_instant_break_even_at_1r(tmp_path):
+    service, zone, connector = _setup(tmp_path)
+    service.config["lebprime_v3_4_0"].pop("profit_lock")
+    assert service._profit_lock_config() == {"enabled": True, "trigger_r": 1.0, "keep_fraction": 0.0, "min_step_r": 0.05, "floor_r": 0.1}
