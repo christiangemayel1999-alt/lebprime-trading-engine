@@ -2505,7 +2505,13 @@ class LebPrimeLiveService:
         balance = float(getattr(account, "balance", 0.0) or 0.0)
         risk_money = min_volume * float(trade_plan["sl_distance_pips"]) * float(symbol_spec.get("pip_value_per_lot") or 0.0)
         risk_percent = risk_money / balance * 100.0 if balance > 0 else 999.0
-        if risk_percent > self.MIN_LOT_ROUND_UP_MAX_RISK_PERCENT:
+        # lebprime_v3_4_0.min_lot_max_risk_pct (default 2.0): with a 0.5% risk rule this must be lowered, or a
+        # tight-stop zone on a small balance can still risk up to 2% at the broker minimum lot.
+        try:
+            limit = float(self._strategy_config().get("min_lot_max_risk_pct", self.MIN_LOT_ROUND_UP_MAX_RISK_PERCENT))
+        except (TypeError, ValueError):
+            limit = self.MIN_LOT_ROUND_UP_MAX_RISK_PERCENT
+        if risk_percent > limit:
             return {**sizing, "reason_code": "volume_below_min_risk_too_high", "min_lot_risk_percent": risk_percent}
         self._log(
             "lebprime_lot_rounded_up",
