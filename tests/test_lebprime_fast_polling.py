@@ -179,10 +179,11 @@ class _StopConnector(_FakeConnector):
         return True, SimpleNamespace(retcode=10009)
 
 
-def _stop_setup(tmp_path, *, side="DEMAND", bid=103.0, stops_level=0):
+def _stop_setup(tmp_path, *, side="DEMAND", bid=103.0, stops_level=0, profit_lock=False):
     """Entry 1 filled; broker SL at the zone SL. DEMAND zone 100-102 (SL 99); SUPPLY zone 100-102 (SL 103)."""
     config = _config(enabled=True, mode="LIVE")
     config["lebprime_v3_4_0"]["parameters"].update({**TRAIL, "tv_zone_parity": True, "zone_window_bars": 500})
+    config["lebprime_v3_4_0"]["profit_lock"] = {"enabled": profit_lock}   # these tests isolate the trail stop path
     connectors = {}
     service = LebPrimeLiveService(config, tmp_path / "live.db", risk_manager=_FakeRiskManager(), risk_state={},
                                   connector_factory=lambda m: connectors.setdefault(m.logical_symbol, _StopConnector(m)))

@@ -1,0 +1,30 @@
+{
+  "_comment": "Proposed V1 settings (24 Dec 2026, NOT live, needs Christian's OK). Merge PR 31, then PR 32. Then put these into /opt/lebprime/app/config.json and reload V1. risk.risk_percent is outside lebprime_v3_4_0.",
+  "risk": {
+    "risk_percent": 0.5
+  },
+  "lebprime_v3_4_0": {
+    "parameters": {
+      "vss3_close_stop": false
+    },
+    "min_lot_max_risk_pct": 0.75,
+    "risk_limits": {
+      "daily_loss_pct": 2.0,
+      "weekly_loss_pct": 12.0,
+      "max_consecutive_losses": 6,
+      "loss_streak_pause_minutes": 120,
+      "cancel_pending_when_blocked": true
+    },
+    "risk_cap": {
+      "enabled": true,
+      "scope": "open",
+      "max_total_risk_pct": 3.0,
+      "max_pending_risk_pct": 3.0,
+      "pending_make_room": true,
+      "max_orders_per_side": 2,
+      "price_area_enabled": true
+    },
+    "profit_lock": {"enabled": true, "trigger_r": 1.0, "keep_fraction": 0.0, "floor_r": 0.1},
+    "pending_resize": {"enabled": true, "tolerance_pct": 10.0, "min_distance_r": 0.3}
+  }
+}

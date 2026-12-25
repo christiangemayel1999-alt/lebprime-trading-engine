@@ -79,6 +79,16 @@ INCREMENTAL_OVERLAP_BARS = 3
 # against the live bid/ask this often, between scans and between contexts of a scan.
 STOP_MANAGER_INTERVAL_SECONDS = 1.5
 STOP_MANAGER_MAX_BACKOFF_SECONDS = 30.0
+# Profit lock (Christian, 8 Dec 2026: a trade that was in profit must never close at a loss and must not give back
+# most of its peak). Once a position has been +trigger_r in profit, its broker SL is kept at keep_fraction of the
+# best profit seen, measured from the broker fill and checked against the live bid/ask every ~1.5 s, independently
+# of the engine's candle-close trail. Config: lebprime_v3_4_0.profit_lock {enabled, trigger_r, keep_fraction, min_step_r}.
+# floor_r: the lock never sits below entry + floor_r x risk once triggered. keep_fraction 0 + floor_r 0.1 = an instant
+# break-even (+0.1R covers spread and commission) as soon as the price reaches +trigger_r, without a candle close.
+# Default (23 Dec 2026 six-year test): instant break-even + 0.1R at +1R. The 13 Dec rule (keep 70% of the peak from
+# +0.5R) is trigger_r 0.5, keep_fraction 0.7, floor_r 0; it tested worse (-0.139 vs -0.136 R/trade with a 1R broker stop).
+PROFIT_LOCK_DEFAULTS = {"enabled": True, "trigger_r": 1.0, "keep_fraction": 0.0, "min_step_r": 0.05, "floor_r": 0.1}
+PROFIT_LOCK_COMMENT = "LP340-LOCK"
 
 
 # Engine events that end a trade (the bot closes whatever is still open at the broker).
@@ -139,10 +149,15 @@ ORDER_WINDOW_REASONS = {"ROLLOVER_GUARD", "WEEKEND_GUARD", "OUTSIDE_TRADE_HOURS"
 WINDOW_CANCEL_PREFIX = "WINDOW_CANCELLED:"
 # Exposure rules (``lebprime_v3_4_0.risk_cap``): an order skipped or cancelled for these reasons is re-tried by the
 # window-restore loop, so it goes back to the broker once there is room again (the placement path re-checks everything).
-EXPOSURE_REASONS = {"RISK_CAP", "PRICE_AREA_TAKEN", "EXPOSURE_UNAVAILABLE", "SIDE_LIMIT", "PENDING_RISK_CAP"}
+EXPOSURE_REASONS = {"RISK_CAP", "PRICE_AREA_TAKEN", "EXPOSURE_UNAVAILABLE", "SIDE_LIMIT", "PENDING_RISK_CAP", "RISK_RESIZE"}
 # Resting orders cancelled while a loss limit blocks new orders (``risk_limits.cancel_pending_when_blocked``);
 # the restore loop puts them back once the limit clears.
 RISK_GUARD_REASON = "RISK_GUARD"
+# Waiting orders keep the lot they were sized with. When the balance falls, a resting order sized on the old balance
+# risks more than risk_percent of the account if it fills. The resize check cancels such an order (MT5 cannot change
+# the volume of a pending order) and the restore loop re-places it at once, sized on the current balance.
+PENDING_RESIZE_DEFAULTS = {"enabled": True, "tolerance_pct": 10.0, "min_distance_r": 0.3}
+PENDING_RESIZE_CHECK_SECONDS = 15
 RESTORABLE_REASONS = ORDER_WINDOW_REASONS | EXPOSURE_REASONS | {RISK_GUARD_REASON}
 RISK_CAP_CHECK_SECONDS = 15
 WINDOW_RESTORE_PREFIX = "WINDOW_RESTORE_REQUESTED:"
@@ -176,6 +191,9 @@ class LebPrimeLiveService:
         # Position ticket -> the engine stop the broker does not hold yet (see manage_stops).
         self._pending_stops: dict[str, dict[str, Any]] = {}
         self._last_stop_check = 0.0
+        # Position ticket -> {"risk", "fill", "side", "peak_r"} for the profit lock (see manage_profit_lock).
+        self._lock_state: dict[str, dict[str, Any]] = {}
+        self._last_lock_check = 0.0
         self.last_scan_seconds: float | None = None
         self.last_scan_bars = 0
         self._build_contexts()
@@ -420,6 +438,7 @@ class LebPrimeLiveService:
             self._reconcile_broker_execution(now)
             self._manage_orphaned_broker_entries(now)
             self._enforce_risk_cap(now)
+            self._resize_pending_to_balance(now)
             self._refresh_risk_guard(now)
             self._apply_order_window_guards(now)
             if execution_enabled and not execution_block_reason:
@@ -1014,34 +1033,13 @@ class LebPrimeLiveService:
         symbol_spec = connector.get_symbol_spec(force_refresh=True)
         direction = "LONG" if zone.side == "DEMAND" else "SHORT"
         sent: list[tuple[int, str]] = []
-        equal_lots = str(context.engine.parameters.get("leg_sizing", "")) == "Entry 1 distance (equal lots)"
         broker_stop = self._broker_stop(context, zone)
         for entry_number, label, entry in candidates:
-            sizing_entry = float(zone.entry1) if equal_lots and zone.entry1 is not None else entry
-            risk_price = abs(sizing_entry - float(zone.sl_price))
             min_sl = self._min_sl_price(context, symbol_spec)
             if min_sl > 0 and abs(entry - float(broker_stop)) + 1e-12 < min_sl:
                 self._execution_rejected(context, zone, payload, "BLOCKED_PRECHECK", f"SL_BELOW_MIN:{abs(entry - float(broker_stop)):.5f}<{min_sl:.5f}", sent, connector)
                 return
-            trade_plan = {
-                "entry_price": entry,
-                "stop_loss": float(zone.sl_price),
-                "tp1": float(zone.tp1_price),
-                "tp2": float(zone.tp2_price),
-                "sl_distance_pips": risk_price / max(float(symbol_spec["pip_size"]), 1e-12),
-                "atr_at_entry": float(zone.atr_at_source or risk_price),
-                "atr_median": float(zone.atr_at_source or risk_price),
-            }
-            sizing = self.risk_manager.calculate_position_size(
-                account,
-                trade_plan,
-                symbol_spec,
-                live_requested=True,
-                reduced_risk=reduced_risk,
-                entry_mode="limit",
-                risk_adjustment=1.0 if context.engine._single_entry() else 0.5,
-            )
-            sizing = self._round_up_to_min_lot(context, zone, entry_number, sizing, trade_plan, symbol_spec, account)
+            sizing, trade_plan, risk_price = self._size_entry(context, zone, entry_number, entry, symbol_spec, account, reduced_risk)
             if not sizing.get("valid"):
                 # Say exactly why: the risk budget, the lot it buys and the broker/config minimum.
                 self._log(
@@ -1193,6 +1191,33 @@ class LebPrimeLiveService:
         payload["execution_status"] = "BROKER_PENDING"
         self.repository.upsert_zone(payload)
         context.last_execution_error = None
+
+    def _size_entry(self, context: LiveContext, zone: ZoneRecord, entry_number: int, entry: float, symbol_spec: dict[str, Any],
+                    account: Any, reduced_risk: bool) -> tuple[dict[str, Any], dict[str, Any], float]:
+        """Lot for one entry from the CURRENT account balance (used at placement and by the pending resize)."""
+        equal_lots = str(context.engine.parameters.get("leg_sizing", "")) == "Entry 1 distance (equal lots)"
+        sizing_entry = float(zone.entry1) if equal_lots and zone.entry1 is not None else float(entry)
+        risk_price = abs(sizing_entry - float(zone.sl_price))
+        trade_plan = {
+            "entry_price": float(entry),
+            "stop_loss": float(zone.sl_price),
+            "tp1": float(zone.tp1_price),
+            "tp2": float(zone.tp2_price),
+            "sl_distance_pips": risk_price / max(float(symbol_spec["pip_size"]), 1e-12),
+            "atr_at_entry": float(zone.atr_at_source or risk_price),
+            "atr_median": float(zone.atr_at_source or risk_price),
+        }
+        sizing = self.risk_manager.calculate_position_size(
+            account,
+            trade_plan,
+            symbol_spec,
+            live_requested=True,
+            reduced_risk=reduced_risk,
+            entry_mode="limit",
+            risk_adjustment=1.0 if context.engine._single_entry() else 0.5,
+        )
+        sizing = self._round_up_to_min_lot(context, zone, entry_number, sizing, trade_plan, symbol_spec, account)
+        return sizing, trade_plan, risk_price
 
     @staticmethod
     def _order_id(result: dict[str, Any]) -> str:
@@ -1986,6 +2011,80 @@ class LebPrimeLiveService:
                   "balance": balance, "cancel_tickets": [item.ticket for item in chosen], "reasons": {item.ticket: reasons[item.ticket] for item in chosen}}, level="WARNING")
         return self._cancel_exposures(chosen, reasons)
 
+    def _pending_resize_config(self) -> dict[str, Any]:
+        configured = self._strategy_config().get("pending_resize", {})
+        merged = {**PENDING_RESIZE_DEFAULTS, **(configured if isinstance(configured, dict) else {})}
+        return {"enabled": bool(merged["enabled"]), "tolerance_pct": max(0.0, float(merged["tolerance_pct"])),
+                "min_distance_r": max(0.0, float(merged["min_distance_r"]))}
+
+    def _resize_pending_to_balance(self, now: datetime) -> int:
+        """Cancel every bot pending order whose lot is more than tolerance_pct above the lot the CURRENT balance gives
+        (same sizing as placement), so the restore loop re-places it with the right lot in the same scan.
+
+        * Only shrinks: an order sized on a lower balance is left alone (no upsizing while it waits).
+        * An order whose entry is within min_distance_r x its stop distance of the price is left for this round:
+          cancelling and re-placing it right at the price could miss the fill.
+        * When even the broker minimum lot is too much risk for the balance (the placement rule), the order is
+          cancelled and the restore loop's sizing check keeps it off the broker until the balance allows it.
+        * A fill that races the cancel is reported by the cancel (not confirmed) and the position is managed as usual."""
+        cfg = self._pending_resize_config()
+        if not cfg["enabled"] or self.risk_manager is None:
+            return 0
+        last = self.__dict__.get("_pending_resize_checked_at")
+        if last is not None and (now - last).total_seconds() < PENDING_RESIZE_CHECK_SECONDS:
+            return 0
+        self.__dict__["_pending_resize_checked_at"] = now
+        symbols = self._selected_symbols()
+        if not symbols:
+            return 0
+        try:
+            account = self._connector(symbols[0]).get_account_info()
+            exposures = {item.ticket: item for item in self._account_exposures() if item.kind == "PENDING"}
+        except Exception as exc:
+            self._log("lebprime_pending_resize_failed", {"error": str(exc)}, level="ERROR")
+            return 0
+        if not exposures or float(getattr(account, "balance", 0.0) or 0.0) <= 0:
+            return 0
+        gate = self.risk_manager.evaluate_risk_gate(self.risk_state, account, _utc_now(), "LEBPRIME_24H", live_requested=True)
+        if not bool(gate.get("live_allowed")):
+            return 0
+        reduced_risk = bool(gate.get("reduced_risk"))
+        cancelled = 0
+        for logical_symbol in symbols:
+            entries = [entry for entry in self.repository.broker_entries_for_symbol(logical_symbol, ("PENDING",)) if str(entry.get("mt5_order_ticket") or "") in exposures]
+            if not entries:
+                continue
+            connector = self._connector(logical_symbol)
+            try:
+                spec = connector.get_symbol_spec()
+                tick = connector.get_tick() if hasattr(connector, "get_tick") else None
+            except Exception as exc:
+                self._log("lebprime_pending_resize_failed", {"symbol": logical_symbol, "error": str(exc)}, level="ERROR")
+                continue
+            mid = None
+            if tick is not None:
+                mid = (float(self._item_value(tick, "bid", 0.0) or 0.0) + float(self._item_value(tick, "ask", 0.0) or 0.0)) / 2.0 or None
+            for entry in entries:
+                ticket = str(entry["mt5_order_ticket"])
+                order = exposures[ticket]
+                context = self.contexts.get(str(entry.get("context_key")))
+                zone = None if context is None else next((item for item in context.engine.zones() if item.engine_zone_id == entry.get("zone_id")), None)
+                if context is None or zone is None or zone.sl_price is None:
+                    continue
+                stop_distance = abs(order.price - float(zone.sl_price))
+                if mid is not None and stop_distance > 0 and abs(mid - order.price) < cfg["min_distance_r"] * stop_distance:
+                    continue
+                sizing, _, _ = self._size_entry(context, zone, int(entry.get("entry_number") or 1), order.price, spec, account, reduced_risk)
+                target = float(sizing.get("volume") or 0.0) if sizing.get("valid") else 0.0
+                if target > 0 and order.volume <= target * (1.0 + cfg["tolerance_pct"] / 100.0) + 1e-9:
+                    continue
+                self._log("lebprime_pending_resize", {"context": context.key, "zone_id": zone.engine_zone_id, "ticket": ticket,
+                                                       "volume": order.volume, "target_volume": target, "balance": float(getattr(account, "balance", 0.0) or 0.0),
+                                                       "reason": "LOT_ABOVE_BALANCE" if target > 0 else str(sizing.get("reason_code") or sizing.get("reason"))}, level="WARNING")
+                result = self._cancel_broker_entry(context, SimpleZone(zone.engine_zone_id), entry, "RISK_RESIZE")
+                cancelled += int(bool(result.get("ok")))
+        return cancelled
+
     def _manage_orphaned_broker_entries(self, now: datetime) -> None:
         """Protect broker orders/positions whose zone the engine no longer manages.
 
@@ -2221,13 +2320,14 @@ class LebPrimeLiveService:
         broker holds is the broker's job. Each retry closes at market if price has traded through the engine
         stop, sends the engine stop if the broker accepts it now, or tightens the clamped stop as price moves
         away. The trail itself is unchanged: it still only moves on candle closes in the engine."""
+        lock_actions = self._run_profit_lock_safely(force=force)
         if not self._pending_stops or not self.started or not self.live_requested:
-            return []
+            return lock_actions
         clock = time.monotonic()
         if not force and clock - self._last_stop_check < STOP_MANAGER_INTERVAL_SECONDS:
-            return []
+            return lock_actions
         self._last_stop_check = clock
-        actions: list[dict[str, Any]] = []
+        actions: list[dict[str, Any]] = list(lock_actions)
         symbols = sorted({item["logical_symbol"] for item in self._pending_stops.values()})
         for logical_symbol in symbols:
             due = {ticket: item for ticket, item in self._pending_stops.items()
@@ -2260,6 +2360,121 @@ class LebPrimeLiveService:
                 item.update({"failures": failures, "next_try": clock + delay})
         return actions
 
+    def _profit_lock_config(self) -> dict[str, Any]:
+        configured = self._strategy_config().get("profit_lock", {})
+        merged = {**PROFIT_LOCK_DEFAULTS, **(configured if isinstance(configured, dict) else {})}
+        return {"enabled": bool(merged["enabled"]), "trigger_r": float(merged["trigger_r"]),
+                "keep_fraction": float(merged["keep_fraction"]), "min_step_r": float(merged["min_step_r"]), "floor_r": float(merged.get("floor_r", 0.0) or 0.0)}
+
+    def _run_profit_lock_safely(self, *, force: bool = False) -> list[dict[str, Any]]:
+        try:
+            return self.manage_profit_lock(force=force)
+        except Exception as exc:
+            self._log("lebprime_profit_lock_failed", {"error": str(exc)}, level="ERROR")
+            return []
+
+    def manage_profit_lock(self, *, force: bool = False) -> list[dict[str, Any]]:
+        """Lock keep_fraction of the best profit of every open bot position once it has reached +trigger_r.
+
+        Runs with the stop manager (~every 1.5 s), from the broker side: risk = |broker fill - original zone SL|,
+        peak = best bid (BUY) / ask (SELL) seen since the fill. The new stop only ever tightens, goes through
+        _apply_protective_stop (price already through it -> close at market; too close -> clamped and retried by
+        the stop manager) and is sent only when it improves the broker SL by at least min_step_r."""
+        settings = self._profit_lock_config()
+        if not settings["enabled"] or not self.started or not self.live_requested:
+            return []
+        clock = time.monotonic()
+        if not force and clock - self._last_lock_check < STOP_MANAGER_INTERVAL_SECONDS:
+            return []
+        self._last_lock_check = clock
+        actions: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for logical_symbol in self._selected_symbols():
+            entries = self.repository.broker_entries_for_symbol(logical_symbol, ("PLACING", "PENDING", "ORDER_HISTORY", "FILLED"))
+            if not entries and not any(item.get("logical_symbol") == logical_symbol for item in self._lock_state.values()):
+                continue
+            connector = self._connector(logical_symbol)
+            try:
+                positions = connector.get_bot_positions() if hasattr(connector, "get_bot_positions") else []
+                tick = connector.get_tick() if hasattr(connector, "get_tick") else None
+            except Exception as exc:
+                self._log("lebprime_profit_lock_failed", {"symbol": logical_symbol, "error": str(exc)}, level="ERROR")
+                continue
+            for position in positions or []:
+                ticket = str(self._item_value(position, "ticket", "") or "")
+                if not ticket:
+                    continue
+                seen.add(ticket)
+                action = self._profit_lock_position(connector, logical_symbol, position, tick, entries, settings)
+                if action is not None:
+                    actions.append(action)
+            for ticket in [key for key, item in self._lock_state.items() if item.get("logical_symbol") == logical_symbol and key not in seen]:
+                self._lock_state.pop(ticket, None)   # position closed
+        return actions
+
+    def _lock_entry_for(self, position: Any, entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+        ids = {str(self._item_value(position, name, "") or "") for name in ("ticket", "identifier")} - {""}
+        comment = str(self._item_value(position, "comment", "") or "")
+        for entry in entries:
+            if {str(entry.get("mt5_order_ticket") or ""), str(entry.get("mt5_position_ticket") or "")} & ids:
+                return entry
+        if comment:
+            return next((entry for entry in entries if str(entry.get("comment") or "") == comment), None)
+        return None
+
+    def _profit_lock_position(self, connector: Any, logical_symbol: str, position: Any, tick: Any, entries: list[dict[str, Any]], settings: dict[str, Any]) -> dict[str, Any] | None:
+        ticket = str(self._item_value(position, "ticket", "") or "")
+        state = self._lock_state.get(ticket)
+        if state is None:
+            entry = self._lock_entry_for(position, entries)
+            if entry is None:
+                # a stale row (CLOSED / CANCELLED) must not hide a live position: the broker is the truth
+                entry = self._lock_entry_for(position, self.repository.broker_entries_for_symbol(logical_symbol, ("CANCELLED", "CLOSED")))
+            if entry is None or not float(entry.get("sl") or 0.0):
+                # without the original zone stop R cannot be measured (the broker SL may already be trailed)
+                self._lock_state[ticket] = {"logical_symbol": logical_symbol, "unmanaged": True}
+                self._log("lebprime_profit_lock_skipped", {"symbol": logical_symbol, "ticket": ticket, "reason": "NO_ORIGINAL_STOP"}, level="WARNING")
+                return None
+            position_type = self._item_value(position, "type", None)
+            if position_type is not None:
+                side = "BUY" if int(position_type) == 0 else "SELL"
+            else:
+                side = "BUY" if str(entry.get("side", "")).upper() in {"BUY", "LONG"} else "SELL"
+            fill = float(self._item_value(position, "price_open", 0.0) or 0.0) or float(entry.get("normalized_price") or entry.get("entry_price") or 0.0)
+            original_sl = float(entry["sl"])
+            direction = 1.0 if side == "BUY" else -1.0
+            risk = (fill - original_sl) * direction
+            if fill <= 0 or original_sl <= 0 or risk <= 0:
+                return None   # no usable original stop: nothing to measure R against
+            state = {"logical_symbol": logical_symbol, "side": side, "fill": fill, "risk": risk, "peak_r": 0.0,
+                     "zone_id": entry.get("zone_id"), "context_key": entry.get("context_key")}
+            self._lock_state[ticket] = state
+        if state.get("unmanaged"):
+            return None
+        side, fill, risk = state["side"], state["fill"], state["risk"]
+        direction = 1.0 if side == "BUY" else -1.0
+        prices = [float(self._item_value(position, "price_current", 0.0) or 0.0)]
+        if tick is not None:
+            prices.append(float(self._item_value(tick, "bid" if side == "BUY" else "ask", 0.0) or 0.0))
+        prices = [price for price in prices if price > 0]
+        if prices:
+            best = max(prices) if side == "BUY" else min(prices)
+            state["peak_r"] = max(state["peak_r"], (best - fill) * direction / risk)
+        if state["peak_r"] < settings["trigger_r"]:
+            return None
+        lock_r = max(settings["keep_fraction"] * state["peak_r"], settings["floor_r"])
+        level = fill + direction * lock_r * risk
+        current_sl = float(self._item_value(position, "sl", 0.0) or 0.0)
+        if current_sl and (level - current_sl) * direction < settings["min_step_r"] * risk:
+            return None
+        action = self._apply_protective_stop(connector, position, side, level, comment=PROFIT_LOCK_COMMENT)
+        action.update({"source": "profit_lock", "zone_id": state.get("zone_id"), "peak_r": round(state["peak_r"], 3), "lock_r": round(lock_r, 3)})
+        context = self.contexts.get(str(state.get("context_key") or ""))
+        if context is not None and action.get("action") != "move_stop_skipped":
+            self._track_pending_stop(context, str(state.get("zone_id") or ""), position, side, level, PROFIT_LOCK_COMMENT, action)
+        self._log("lebprime_profit_lock", {"symbol": logical_symbol, **action}, level="INFO" if action.get("ok", True) else "ERROR")
+        return action
+
     @staticmethod
     def _offset(connector: Any) -> int:
         return int(getattr(connector, "server_time_offset_seconds", 0) or 0)
@@ -2290,7 +2505,13 @@ class LebPrimeLiveService:
         balance = float(getattr(account, "balance", 0.0) or 0.0)
         risk_money = min_volume * float(trade_plan["sl_distance_pips"]) * float(symbol_spec.get("pip_value_per_lot") or 0.0)
         risk_percent = risk_money / balance * 100.0 if balance > 0 else 999.0
-        if risk_percent > self.MIN_LOT_ROUND_UP_MAX_RISK_PERCENT:
+        # lebprime_v3_4_0.min_lot_max_risk_pct (default 2.0): with a 0.5% risk rule this must be lowered, or a
+        # tight-stop zone on a small balance can still risk up to 2% at the broker minimum lot.
+        try:
+            limit = float(self._strategy_config().get("min_lot_max_risk_pct", self.MIN_LOT_ROUND_UP_MAX_RISK_PERCENT))
+        except (TypeError, ValueError):
+            limit = self.MIN_LOT_ROUND_UP_MAX_RISK_PERCENT
+        if risk_percent > limit:
             return {**sizing, "reason_code": "volume_below_min_risk_too_high", "min_lot_risk_percent": risk_percent}
         self._log(
             "lebprime_lot_rounded_up",
