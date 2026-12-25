@@ -76,3 +76,13 @@ broker stop at the SL.
 
 `leg_sizing` defaults to `Entry 1 distance (equal lots)`: both entries are sized from Entry 1's risk,
 so a close beyond the SL cannot turn Entry 2 (sized on a much smaller distance) into a multi-R loss.
+
+## Loss limits and resting-order risk (20 Dec 2026)
+
+All switches below are off unless the live `config.json` sets them; `docs/presets/v1_risk_controlled_test.json` holds the controlled-test values.
+
+- `risk_limits.daily_loss_pct` (default 6) / `weekly_loss_pct` (12) / `max_consecutive_losses` (6, paused for `loss_streak_pause_minutes`): computed from broker deals. They block new orders.
+- `risk_limits.cancel_pending_when_blocked` (default false): while any of those limits blocks, resting LIMITs are cancelled too (reason `RISK_GUARD`). Before this, resting orders kept filling after the limit tripped (16 Dec: 15 fills, about -$190; week 14-18 Dec: 23 fills, -15.6R). The restore loop puts untouched zones back once the limit clears.
+- `risk_cap.max_pending_risk_pct` (default 0 = off): ceiling on the broker-stop risk of all resting orders, % of balance. 20 Dec Sunday open: 32 orders = 105% of balance.
+- `risk_cap.pending_make_room` (default true): when a new order does not fit under that ceiling, resting orders that sit further from price than the new one (measured in each order's own stop-widths, so gold and US30 compare) are cancelled, furthest first, to make room. Nearer orders are never pushed out, and if room cannot be made the new order waits (`PENDING_RISK_CAP`, restorable). This is what keeps stale far orders from freezing the bot, as the PR 29 cap did on 15 Dec.
+- `risk_cap.max_orders_per_side`, `risk_cap.price_area_mode` ("own" / "max"): anti-stacking rules from 16 Dec, off by default.

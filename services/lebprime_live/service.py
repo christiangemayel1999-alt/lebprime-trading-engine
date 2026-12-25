@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import pandas as pd
 
@@ -139,8 +139,11 @@ ORDER_WINDOW_REASONS = {"ROLLOVER_GUARD", "WEEKEND_GUARD", "OUTSIDE_TRADE_HOURS"
 WINDOW_CANCEL_PREFIX = "WINDOW_CANCELLED:"
 # Exposure rules (``lebprime_v3_4_0.risk_cap``): an order skipped or cancelled for these reasons is re-tried by the
 # window-restore loop, so it goes back to the broker once there is room again (the placement path re-checks everything).
-EXPOSURE_REASONS = {"RISK_CAP", "PRICE_AREA_TAKEN", "EXPOSURE_UNAVAILABLE"}
-RESTORABLE_REASONS = ORDER_WINDOW_REASONS | EXPOSURE_REASONS
+EXPOSURE_REASONS = {"RISK_CAP", "PRICE_AREA_TAKEN", "EXPOSURE_UNAVAILABLE", "SIDE_LIMIT", "PENDING_RISK_CAP"}
+# Resting orders cancelled while a loss limit blocks new orders (``risk_limits.cancel_pending_when_blocked``);
+# the restore loop puts them back once the limit clears.
+RISK_GUARD_REASON = "RISK_GUARD"
+RESTORABLE_REASONS = ORDER_WINDOW_REASONS | EXPOSURE_REASONS | {RISK_GUARD_REASON}
 RISK_CAP_CHECK_SECONDS = 15
 WINDOW_RESTORE_PREFIX = "WINDOW_RESTORE_REQUESTED:"
 WINDOW_RESTORE_RETRY_SECONDS = 60
@@ -1601,6 +1604,8 @@ class LebPrimeLiveService:
         window = self._rollover_reason(now) or self._trade_hours_reason(now)
         if window == "WEEKEND_GUARD":
             self._close_positions_before_weekend()
+        if not window and self.risk_guard.get("blocked") and self._cancel_pending_when_blocked():
+            window = RISK_GUARD_REASON
         max_age = int(self._strategy_config().get("max_pending_minutes", 0) or 0)
         if not window and max_age <= 0:
             return
@@ -1618,6 +1623,13 @@ class LebPrimeLiveService:
                     owner = self.contexts.get(str(entry.get("context_key"))) or context
                     if owner is not None:
                         self._cancel_broker_entry(owner, SimpleZone(str(entry["zone_id"])), entry, reason)
+
+    def _cancel_pending_when_blocked(self) -> bool:
+        """``risk_limits.cancel_pending_when_blocked`` (default false): when a daily / weekly loss limit or the loss-streak
+        pause blocks new orders, also pull the resting LIMITs (they kept filling while blocked on 16 Dec 2026:
+        15 fills, about -$190). They are re-placed by the restore loop once the limit clears."""
+        cfg = self._strategy_config().get("risk_limits", {})
+        return bool(cfg.get("cancel_pending_when_blocked", False)) if isinstance(cfg, dict) else False
 
     def _close_positions_before_weekend(self) -> int:
         """Close the bot's open positions when the weekend window starts (Fri 16:30 New York).
@@ -1781,6 +1793,15 @@ class LebPrimeLiveService:
             "price_area_enabled": bool(cfg.get("price_area_enabled", True)),
             "price_area_r": float(cfg.get("price_area_r", exposure_rules.DEFAULT_PRICE_AREA_R)),
             "scope": "open_and_pending" if str(cfg.get("scope", "open")).strip().lower() == "open_and_pending" else "open",
+            # Anti-stacking (16 Dec 2026, all off by default): at most N orders + positions per symbol and side;
+            # price area = the larger of the new order's and the existing order's own area ("max") instead of the
+            # new order's only ("own"); ceiling on the total risk of resting orders (% of balance).
+            "max_orders_per_side": int(cfg.get("max_orders_per_side", 0) or 0),
+            "price_area_mode": "max" if str(cfg.get("price_area_mode", "own")).strip().lower() == "max" else "own",
+            "max_pending_risk_pct": float(cfg.get("max_pending_risk_pct", 0) or 0),
+            # With the resting-risk ceiling on, a new order nearer to price (in stop-widths) than resting ones may
+            # cancel the furthest of them to fit, so stale far orders cannot freeze the bot (default on).
+            "pending_make_room": bool(cfg.get("pending_make_room", True)),
         }
 
     def _account_exposures(self) -> list[exposure_rules.Exposure]:
@@ -1807,7 +1828,8 @@ class LebPrimeLiveService:
         """Why a new order must not go to the broker now (``RISK_CAP`` / ``PRICE_AREA_TAKEN`` /
         ``EXPOSURE_UNAVAILABLE``), or None. Checked after sizing, with the order's real volume and broker stop."""
         cfg = self._risk_cap_config()
-        if not cfg["enabled"] and not cfg["price_area_enabled"]:
+        stacking = cfg["max_orders_per_side"] > 0 or cfg["max_pending_risk_pct"] > 0
+        if not cfg["enabled"] and not cfg["price_area_enabled"] and not stacking:
             return None
         side = "BUY" if direction == "LONG" else "SELL"
         symbol = str(symbol_spec.get("symbol") or context.mt5_symbol)
@@ -1817,17 +1839,28 @@ class LebPrimeLiveService:
         except Exception as exc:  # fail closed: without the broker's book the cap cannot be checked
             self._log("lebprime_exposure_blocked", {**base, "reason": "EXPOSURE_UNAVAILABLE", "error": str(exc)}, level="WARNING")
             return "EXPOSURE_UNAVAILABLE"
+        own = {self._order_comment(zone.engine_zone_id, label) for label in ("ENTRY1", "ENTRY2")}
+        if cfg["max_orders_per_side"] > 0:
+            count = exposure_rules.side_count(exposures, symbol, side, own)
+            if count >= cfg["max_orders_per_side"]:
+                self._log("lebprime_side_limit_blocked", {**base, "reason": "SIDE_LIMIT", "existing": count, "max_orders_per_side": cfg["max_orders_per_side"]}, level="WARNING")
+                return "SIDE_LIMIT"
         if cfg["price_area_enabled"] and zone.sl_price is not None:
-            width = cfg["price_area_r"] * abs(float(entry) - float(zone.sl_price))
-            own = {self._order_comment(zone.engine_zone_id, label) for label in ("ENTRY1", "ENTRY2")}
-            conflict = exposure_rules.price_area_conflict(symbol, side, float(entry), width, exposures, own)
+            planned = abs(float(entry) - float(zone.sl_price))
+            width = cfg["price_area_r"] * planned
+            other = None
+            if cfg["price_area_mode"] == "max" and broker_stop and abs(float(entry) - float(broker_stop)) > 0:
+                # existing orders carry only their broker stop; scale it back to their planned stop with this order's ratio
+                ratio = planned / abs(float(entry) - float(broker_stop))
+                other = lambda item: cfg["price_area_r"] * abs(item.price - item.sl) * ratio if item.sl else 0.0
+            conflict = exposure_rules.price_area_conflict(symbol, side, float(entry), width, exposures, own, other)
             if conflict is not None:
                 self._log("lebprime_price_area_blocked", {**base, "reason": "PRICE_AREA_TAKEN", "area_width": round(width, 6),
                           "existing_kind": conflict.kind, "existing_ticket": conflict.ticket, "existing_price": conflict.price}, level="WARNING")
                 return "PRICE_AREA_TAKEN"
+        new_risk = exposure_rules.stop_risk(side, float(entry), float(broker_stop), float(volume), exposure_rules.value_per_price(symbol_spec))
+        balance = float(getattr(account, "balance", 0.0) or 0.0)
         if cfg["enabled"]:
-            new_risk = exposure_rules.stop_risk(side, float(entry), float(broker_stop), float(volume), exposure_rules.value_per_price(symbol_spec))
-            balance = float(getattr(account, "balance", 0.0) or 0.0)
             counted = exposure_rules.open_scope(exposures) if cfg["scope"] == "open" else exposures
             allowed, after, cap = exposure_rules.cap_allows(counted, new_risk, balance, cfg["max_total_risk_pct"])
             if not allowed:
@@ -1836,7 +1869,67 @@ class LebPrimeLiveService:
                           "open_positions": sum(1 for item in exposures if item.kind == "POSITION"), "pending_orders": sum(1 for item in exposures if item.kind == "PENDING"),
                           "scope": cfg["scope"]}, level="WARNING")
                 return "RISK_CAP"
+        if cfg["max_pending_risk_pct"] > 0:
+            # Checked last: making room cancels resting orders, which must not happen for an order another rule refuses.
+            pending = [item for item in exposures if item.kind == "PENDING" and item.comment not in own]
+            mids = self._exposure_mids([context.logical_symbol])
+            mid = mids.get(symbol)
+            new_distance = abs(float(entry) - mid) / abs(float(entry) - float(broker_stop)) if mid is not None and abs(float(entry) - float(broker_stop)) > 0 else 0.0
+            distance = lambda item: exposure_rules.distance_r(item, mids.get(item.symbol))
+            if cfg["pending_make_room"]:
+                if pending and any(item.symbol not in mids for item in pending):
+                    mids.update(self._exposure_mids(self._selected_symbols()))
+                give_way = exposure_rules.pending_make_room(pending, new_risk, new_distance, balance, cfg["max_pending_risk_pct"], distance)
+            else:
+                allowed, _, _ = exposure_rules.cap_allows(pending, new_risk, balance, cfg["max_pending_risk_pct"])
+                give_way = [] if allowed else None
+            if give_way is None:
+                allowed, after, cap = exposure_rules.cap_allows(pending, new_risk, balance, cfg["max_pending_risk_pct"])
+                self._log("lebprime_pending_risk_blocked", {**base, "reason": "PENDING_RISK_CAP", "new_risk": round(new_risk, 2), "pending_after": round(after, 2),
+                          "cap": round(cap, 2), "balance": balance, "max_pending_risk_pct": cfg["max_pending_risk_pct"], "distance_r": round(new_distance, 3)}, level="WARNING")
+                return "PENDING_RISK_CAP"
+            if give_way:
+                self._log("lebprime_pending_make_room", {**base, "new_risk": round(new_risk, 2), "distance_r": round(new_distance, 3),
+                          "cancel_tickets": [item.ticket for item in give_way], "cancel_distance_r": [round(distance(item), 3) for item in give_way]}, level="WARNING")
+                if self._cancel_exposures(give_way, {item.ticket: "PENDING_RISK_CAP" for item in give_way}) < len(give_way):
+                    return "PENDING_RISK_CAP"  # a cancel failed: do not stack the new order on top
         return None
+
+    def _exposure_mids(self, symbols: Iterable[str]) -> dict[str, float]:
+        """Broker symbol -> current mid price, for the given logical symbols (symbols without a tick are left out)."""
+        mids: dict[str, float] = {}
+        for logical_symbol in symbols:
+            try:
+                connector = self._connector(logical_symbol)
+                tick = connector.get_tick() if hasattr(connector, "get_tick") else None
+                if tick is None:
+                    continue
+                bid = float(self._item_value(tick, "bid", 0.0) or 0.0)
+                ask = float(self._item_value(tick, "ask", 0.0) or 0.0)
+                if bid > 0 and ask > 0:
+                    symbol = str(connector.get_symbol_spec().get("symbol") or getattr(connector, "symbol", logical_symbol))
+                    mids[symbol] = (bid + ask) / 2.0
+            except Exception:
+                continue
+        return mids
+
+    def _cancel_exposures(self, items: Iterable[exposure_rules.Exposure], reasons: dict[str, str]) -> int:
+        """Cancel the bot's pending orders behind ``items`` with each ticket's reason (restorable). Returns the count cancelled."""
+        by_ticket: dict[str, dict[str, Any]] = {}
+        for logical_symbol in self._selected_symbols():
+            for entry in self.repository.broker_entries_for_symbol(logical_symbol, ("PENDING", "PLACING")):
+                if entry.get("mt5_order_ticket"):
+                    by_ticket[str(entry["mt5_order_ticket"])] = entry
+        cancelled = 0
+        for item in items:
+            entry = by_ticket.get(item.ticket)
+            owner = self.contexts.get(str((entry or {}).get("context_key")))
+            if entry is None or owner is None:
+                self._log("lebprime_risk_cap_cancel_skipped", {"ticket": item.ticket, "symbol": item.symbol, "reason": "NO_BOT_RECORD"}, level="WARNING")
+                continue
+            result = self._cancel_broker_entry(owner, SimpleZone(str(entry["zone_id"])), entry, reasons[item.ticket])
+            cancelled += int(bool(result.get("ok")))
+        return cancelled
 
     def _enforce_risk_cap(self, now: datetime) -> int:
         """Scope "open": cancel every pending order that would take open-position risk past the cap if it filled now.
@@ -1845,7 +1938,7 @@ class LebPrimeLiveService:
         Open positions are never touched. Cancelled zones are re-placed by the restore loop once there is room.
         Runs at most every RISK_CAP_CHECK_SECONDS (each check reads the broker book of every symbol)."""
         cfg = self._risk_cap_config()
-        if not cfg["enabled"]:
+        if not cfg["enabled"] and cfg["max_orders_per_side"] <= 0 and cfg["max_pending_risk_pct"] <= 0:
             return 0
         last = self.__dict__.get("_risk_cap_checked_at")
         if last is not None and (now - last).total_seconds() < RISK_CAP_CHECK_SECONDS:
@@ -1870,29 +1963,28 @@ class LebPrimeLiveService:
             return 0
         if balance <= 0:
             return 0
-        if cfg["scope"] == "open":
-            chosen = exposure_rules.pending_over_open_cap(exposures, balance, cfg["max_total_risk_pct"])
-        else:
-            chosen = exposure_rules.cap_cancellations(exposures, balance, cfg["max_total_risk_pct"], lambda item: abs(item.price - mids.get(item.symbol, item.price)))
+        distance = lambda item: abs(item.price - mids.get(item.symbol, item.price))
+        reasons: dict[str, str] = {}
+        if cfg["enabled"]:
+            if cfg["scope"] == "open":
+                capped = exposure_rules.pending_over_open_cap(exposures, balance, cfg["max_total_risk_pct"])
+            else:
+                capped = exposure_rules.cap_cancellations(exposures, balance, cfg["max_total_risk_pct"], distance)
+            reasons.update({item.ticket: "RISK_CAP" for item in capped})
+        left = [item for item in exposures if item.ticket not in reasons or item.kind != "PENDING"]
+        for item in exposure_rules.side_count_excess(left, cfg["max_orders_per_side"], distance):
+            reasons.setdefault(item.ticket, "SIDE_LIMIT")
+        left = [item for item in exposures if item.ticket not in reasons or item.kind != "PENDING"]
+        # Across symbols, "furthest" is measured in each order's own stop-widths, not raw price (gold vs US30 points).
+        distance_r = lambda item: exposure_rules.distance_r(item, mids.get(item.symbol))
+        for item in exposure_rules.pending_risk_excess(left, balance, cfg["max_pending_risk_pct"], distance_r):
+            reasons.setdefault(item.ticket, "PENDING_RISK_CAP")
+        chosen = [item for item in exposures if item.kind == "PENDING" and item.ticket in reasons]
         if not chosen:
             return 0
         self._log("lebprime_risk_cap_exceeded", {"scope": cfg["scope"], "open_risk": round(exposure_rules.total_risk(exposure_rules.open_scope(exposures)), 2), "total_risk": round(exposure_rules.total_risk(exposures), 2), "cap": round(exposure_rules.cap_amount(balance, cfg["max_total_risk_pct"]), 2),
-                  "balance": balance, "cancel_tickets": [item.ticket for item in chosen]}, level="WARNING")
-        cancelled = 0
-        by_ticket: dict[str, dict[str, Any]] = {}
-        for logical_symbol in symbols:
-            for entry in self.repository.broker_entries_for_symbol(logical_symbol, ("PENDING", "PLACING")):
-                if entry.get("mt5_order_ticket"):
-                    by_ticket[str(entry["mt5_order_ticket"])] = entry
-        for item in chosen:
-            entry = by_ticket.get(item.ticket)
-            owner = self.contexts.get(str((entry or {}).get("context_key")))
-            if entry is None or owner is None:
-                self._log("lebprime_risk_cap_cancel_skipped", {"ticket": item.ticket, "symbol": item.symbol, "reason": "NO_BOT_RECORD"}, level="WARNING")
-                continue
-            result = self._cancel_broker_entry(owner, SimpleZone(str(entry["zone_id"])), entry, "RISK_CAP")
-            cancelled += int(bool(result.get("ok")))
-        return cancelled
+                  "balance": balance, "cancel_tickets": [item.ticket for item in chosen], "reasons": {item.ticket: reasons[item.ticket] for item in chosen}}, level="WARNING")
+        return self._cancel_exposures(chosen, reasons)
 
     def _manage_orphaned_broker_entries(self, now: datetime) -> None:
         """Protect broker orders/positions whose zone the engine no longer manages.
