@@ -1762,6 +1762,45 @@ class LebPrimeEngine(IndicatorEngine):
             p += 1
         return zones
 
+    def set_h4_bars(self, close_times: list[int], closes: list[float]) -> None:
+        """Real closed H4 candles for the trend filter (the live service fetches them from MT5).
+
+        ``close_times`` are the candles' close times (epoch seconds, ascending). EMA50 / EMA200 are computed
+        once here (each seeded with the SMA of its first N closes); ``_vss3_trend_ok`` then uses the last H4
+        candle that had closed by the close of the candle being processed, so history replays see no future H4."""
+        fast: list[float | None] = []
+        slow: list[float | None] = []
+        state = {50: [0.0, None], 200: [0.0, None]}
+        for n, close in enumerate(closes, start=1):
+            for length, out in ((50, fast), (200, slow)):
+                total, value = state[length]
+                if value is None:
+                    total += float(close)
+                    if n >= length:
+                        value = total / length
+                else:
+                    value = value + 2.0 / (length + 1) * (float(close) - value)
+                state[length] = [total, value]
+                out.append(value)
+        self._vss3_h4_ext = {"t": [int(t) for t in close_times], "fast": fast, "slow": slow}
+
+    def _vss3_trend_from_h4_bars(self, demand: bool) -> bool | None:
+        """Trend from the fetched H4 candles, or None (use the candles built here) when none cover this candle."""
+        ext = self.__dict__.get("_vss3_h4_ext")
+        if not ext or not ext["t"] or not self._bars:
+            return None
+        from bisect import bisect_right
+
+        try:
+            bar_end = self._epoch_seconds(self._bars[-1].timestamp) + (self._timeframe_minutes() or 1) * 60
+        except ValueError:
+            return None
+        idx = bisect_right(ext["t"], bar_end) - 1
+        if idx < 0 or ext["fast"][idx] is None or ext["slow"][idx] is None:
+            return None
+        fast, slow = ext["fast"][idx], ext["slow"][idx]
+        return fast > slow if demand else fast < slow
+
     def _vss3_trend_ok(self, demand: bool) -> bool:
         """H4 trend filter (``vss3_trend_filter``, Live model): buys only while the H4 EMA50 is above the H4 EMA200,
         sells only while it is below. H4 candles are built from this timeframe's closed candles (UTC 00/04/08/...
@@ -1769,6 +1808,9 @@ class LebPrimeEngine(IndicatorEngine):
         Until 200 H4 closes exist nothing is allowed."""
         if not self._live_mode() or not bool(self.parameters.get("vss3_trend_filter", False)):
             return True
+        external = self._vss3_trend_from_h4_bars(demand)
+        if external is not None:
+            return external
         st = self.__dict__.get("_vss3_h4")
         if st is None:
             st = self._vss3_h4 = {"next": 0, "bucket": None, "close": None, "n": 0, "fast": None, "slow": None, "sum_f": 0.0, "sum_s": 0.0, "closes": []}
