@@ -134,6 +134,8 @@ def test_risk_guard_blocks_after_daily_loss_and_loss_streak(tmp_path):
     assert connector.sent == []
     connector.deals.append(_deal(9, 900.0, datetime(2026, 12, 3, 14, tzinfo=timezone.utc)))
     service._refresh_risk_guard(now)
+    assert service.risk_guard["reasons"] == ["LOSS_STREAK_PAUSE"]   # the 2 h pause (from 13:00) runs its full time
+    service._refresh_risk_guard(datetime(2026, 12, 3, 15, 1, tzinfo=timezone.utc))
     assert not service.risk_guard["blocked"]
 
 

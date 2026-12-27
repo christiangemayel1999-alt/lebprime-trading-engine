@@ -1637,7 +1637,8 @@ class LebPrimeLiveService:
         The legacy risk state was never fed by this strategy (daily_pnl 0, consecutive_losses 0 all week), so no
         limit could ever fire. Broker deals are the source of truth and survive restarts.
         Config ``lebprime_v3_4_0.risk_limits``: daily_loss_pct (6), weekly_loss_pct (12), max_consecutive_losses
-        (6), loss_streak_pause_minutes (120). Blocks NEW orders only; open trades keep their stops."""
+        (6), loss_streak_pause_minutes (120), loss_streak_daily_reset (false), include_floating_loss (false).
+        Blocks NEW orders only; open trades keep their stops."""
         cfg = self._strategy_config().get("risk_limits", {})
         cfg = cfg if isinstance(cfg, dict) else {}
         symbols = self._selected_symbols()
@@ -1671,32 +1672,43 @@ class LebPrimeLiveService:
         week = today - pd.Timedelta(days=today.weekday())
         day_pnl = sum(row["pnl"] for row in trades if row["closed_at"] >= today)
         week_pnl = sum(row["pnl"] for row in trades if row["closed_at"] >= week)
-        streak = 0
-        for row in reversed(trades):
-            if row["pnl"] < 0:
-                streak += 1
-            else:
-                break
-        balance = float(getattr(account, "balance", 0.0) or 0.0)
+        max_streak = int(cfg.get("max_consecutive_losses", 6))
+        streak, pause_until = self._loss_streak(trades, max_streak, pd.Timedelta(minutes=int(cfg.get("loss_streak_pause_minutes", 120))),
+                                                daily_reset=bool(cfg.get("loss_streak_daily_reset", False)), today=today)
+        floating = 0.0
+        if bool(cfg.get("include_floating_loss", False)):
+            # Optional: count what the open positions are losing right now (an open gain never offsets a loss).
+            floating = min(0.0, float(getattr(account, "equity", balance) or balance) - balance)
         reasons: list[str] = []
         day_start, week_start = balance - day_pnl, balance - week_pnl
-        if day_start > 0 and -day_pnl / day_start * 100.0 >= float(cfg.get("daily_loss_pct", 6.0)):
+        if day_start > 0 and -(day_pnl + floating) / day_start * 100.0 >= float(cfg.get("daily_loss_pct", 6.0)):
             reasons.append("DAILY_LOSS_LIMIT")
-        if week_start > 0 and -week_pnl / week_start * 100.0 >= float(cfg.get("weekly_loss_pct", 12.0)):
+        if week_start > 0 and -(week_pnl + floating) / week_start * 100.0 >= float(cfg.get("weekly_loss_pct", 12.0)):
             reasons.append("WEEKLY_LOSS_LIMIT")
-        max_streak = int(cfg.get("max_consecutive_losses", 6))
-        if max_streak > 0 and streak >= max_streak and trades:
-            pause = pd.Timedelta(minutes=int(cfg.get("loss_streak_pause_minutes", 120)))
-            if pd.Timestamp(now) - trades[-1]["closed_at"] < pause:
-                reasons.append("LOSS_STREAK_PAUSE")
+        if pause_until is not None and pd.Timestamp(now) < pause_until:
+            reasons.append("LOSS_STREAK_PAUSE")
         previous = bool(self.risk_guard.get("blocked"))
         self.risk_guard = {
             "blocked": bool(reasons), "reasons": reasons, "day_pnl": round(day_pnl, 2), "week_pnl": round(week_pnl, 2),
-            "consecutive_losses": streak, "balance": balance, "updated_at": now.isoformat(),
+            "consecutive_losses": streak, "balance": balance, "updated_at": now.isoformat(), "computed": True,
+            "floating_loss": round(floating, 2), "loss_streak_pause_until": pause_until.isoformat() if pause_until is not None else None,
         }
         self.risk_state["lebprime_risk"] = dict(self.risk_guard)
         if bool(reasons) != previous:
             self._log("lebprime_risk_guard_changed", dict(self.risk_guard), level="ERROR" if reasons else "WARNING")
+
+    @staticmethod
+    def _loss_streak(trades: list[dict[str, Any]], limit: int, pause: pd.Timedelta, *, daily_reset: bool, today: pd.Timestamp) -> tuple[int, pd.Timestamp | None]:
+        """(losses in a row now, end of the pause). The trades are walked in closing order, so a pause that has
+        started runs its full time: a winner closing during it used to reset the count and lift the pause at once."""
+        streak, pause_until = 0, None
+        for row in trades:
+            if daily_reset and row["closed_at"] < today:
+                continue
+            streak = streak + 1 if row["pnl"] < 0 else 0
+            if limit > 0 and streak >= limit:
+                pause_until = row["closed_at"] + pause
+        return streak, pause_until
 
     def _apply_order_window_guards(self, now: datetime) -> None:
         """Cancel resting LIMITs during the rollover / weekend window, outside trade hours, or past
