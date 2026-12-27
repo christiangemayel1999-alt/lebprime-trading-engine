@@ -159,7 +159,7 @@ RISK_GUARD_REASON = "RISK_GUARD"
 # Waiting orders keep the lot they were sized with. When the balance falls, a resting order sized on the old balance
 # risks more than risk_percent of the account if it fills. The resize check cancels such an order (MT5 cannot change
 # the volume of a pending order) and the restore loop re-places it at once, sized on the current balance.
-PENDING_RESIZE_DEFAULTS = {"enabled": True, "tolerance_pct": 10.0, "min_distance_r": 0.3}
+PENDING_RESIZE_DEFAULTS = {"enabled": True, "tolerance_pct": 10.0, "min_distance_r": 0.3, "allow_grow": False}
 PENDING_RESIZE_CHECK_SECONDS = 15
 # The loss limits could not be computed yet (no broker answer since the start); re-tried by the restore loop.
 RISK_STATE_REASON = "LOSS_LIMITS_UNKNOWN"
@@ -964,6 +964,8 @@ class LebPrimeLiveService:
         return item.get(name, default) if isinstance(item, dict) else getattr(item, name, default)
 
     def _find_existing_broker_evidence(self, connector: Any, comment: str, *, ignore_history_tickets: set[str] | None = None) -> dict[str, Any] | None:
+        cancelled_states = {getattr(getattr(connector, "mt5", None), name, default) for name, default in
+                            (("ORDER_STATE_CANCELED", -9991), ("ORDER_STATE_EXPIRED", -9992), ("ORDER_STATE_REJECTED", -9993))}
         sources = (
             ("PENDING", "get_pending_orders"),
             ("ORDER_HISTORY", "get_bot_order_history"),
@@ -978,6 +980,8 @@ class LebPrimeLiveService:
                 ticket = self._item_value(item, "order") or self._item_value(item, "ticket")
                 if status == "ORDER_HISTORY" and ignore_history_tickets and str(ticket or "") in ignore_history_tickets:
                     continue  # the order this window restoration replaces (a fill would still show as a deal)
+                if status == "ORDER_HISTORY" and ignore_history_tickets is not None and self._item_value(item, "state") in cancelled_states:
+                    continue  # an earlier cancelled order of the same zone: without this a zone could be restored only once
                 evidence = {"broker_status": status, "mt5_order_ticket": str(ticket or "")}
                 if status == "FILLED":
                     evidence.update(
@@ -1476,7 +1480,7 @@ class LebPrimeLiveService:
                 )
                 pending = next((item for item in open_orders if matches(item)), None)
                 deal = next((item for item in deals if matches(item)), None)
-                history_order = next((item for item in orders_history if matches(item)), None)
+                history_order = self._history_order_for(entry, orders_history, matches, self._offset(connector))
                 if pending is not None:
                     entry.update(
                         {
@@ -1564,6 +1568,23 @@ class LebPrimeLiveService:
                     entry["broker_closed_at"] = now.isoformat() if entry["broker_status"] == "CANCELLED" else entry.get("broker_closed_at")
                     entry["updated_at"] = now.isoformat()
                     self.repository.upsert_broker_entry(entry)
+
+    def _history_order_for(self, entry: dict[str, Any], orders_history: list[Any], matches: Callable[[Any], bool], offset: int) -> Any | None:
+        """The finished order of THIS row. A re-placed zone reuses its order comment, so an older cancelled order of
+        the same zone matches by comment too and used to mark the new, live order CANCELLED."""
+        found = [item for item in orders_history if matches(item)]
+        ticket = str(entry.get("mt5_order_ticket") or "")
+        if ticket:
+            return next((item for item in found if ticket in {str(self._item_value(item, "ticket", "") or ""), str(self._item_value(item, "order", "") or "")}), None)
+        sent = pd.to_datetime(entry.get("updated_at"), utc=True, errors="coerce")
+        for item in found:
+            raw = self._item_value(item, "time_setup_msc") or self._item_value(item, "time_setup")
+            if raw is None or pd.isna(sent):
+                return item
+            setup = pd.Timestamp(self._broker_time({"time": raw}, _utc_now(), offset))
+            if setup >= sent - pd.Timedelta(seconds=60):
+                return item
+        return None
 
     # ------------------------------------------------------------------ order guards (risk, rollover, hours)
     def _min_sl_price(self, context: LiveContext, symbol_spec: dict[str, Any]) -> float:
@@ -1808,6 +1829,7 @@ class LebPrimeLiveService:
                     if not pd.isna(created) and pd.Timestamp(now) - created >= pd.Timedelta(minutes=max_age):
                         continue
                 tried[zone.engine_zone_id] = now
+                before = [dict(entry) for entry in entries]
                 for entry in entries:
                     old_ticket = str(entry.get("mt5_order_ticket") or "")
                     entry.update({"broker_status": "NOT_PLACED", "mt5_order_ticket": None, "execution_eligible": 1, "historical": 0,
@@ -1818,9 +1840,38 @@ class LebPrimeLiveService:
                 row["updated_at"] = now.isoformat()
                 self.repository.upsert_zone(row)
                 self._log("lebprime_window_restore", {"context": context.key, "zone_id": zone.engine_zone_id})
-                self._execute_primary(context, zone, row)
+                try:
+                    self._execute_primary(context, zone, row)
+                except Exception as exc:   # e.g. the broker did not answer: put the rows back and go on with the next zone
+                    self._log("lebprime_window_restore_failed", {"context": context.key, "zone_id": zone.engine_zone_id, "error": str(exc)}, level="ERROR")
+                self._keep_restorable(before)
                 restored += 1
         return restored
+
+    def _keep_restorable(self, before: list[dict[str, Any]]) -> None:
+        """An order that was resting before the bot cancelled it stays restorable while only a passing condition blocks
+        it (wide spread, balance, margin, a loss limit, no broker answer). Those refusals used to be final, so one
+        wide spread at the 23:15 UTC restore lost the order for good; a RISK_RESIZE cancel never came back."""
+        for old in before:
+            fresh = self.repository.broker_entry(str(old["zone_id"]), int(old["entry_number"]))
+            if fresh is None or fresh.get("mt5_order_ticket") or not str(old.get("failure_reason") or "").startswith(WINDOW_CANCEL_PREFIX):
+                continue
+            reason = str(fresh.get("failure_reason") or "")
+            unsent = fresh.get("broker_status") == "NOT_PLACED" and reason.startswith(WINDOW_RESTORE_PREFIX)
+            blocked = fresh.get("broker_status") in {"BLOCKED_PRECHECK", "RISK_BLOCKED"} and self._is_transient_block(reason)
+            if unsent or blocked:
+                fresh.update({"broker_status": "CANCELLED", "mt5_order_ticket": old.get("mt5_order_ticket"), "broker_closed_at": old.get("broker_closed_at"),
+                              "failure_reason": old["failure_reason"], "updated_at": _utc_now().isoformat()})
+                self.repository.upsert_broker_entry(fresh)
+
+    @staticmethod
+    def _is_transient_block(reason: str) -> bool:
+        return reason in RESTORABLE_REASONS | TRANSIENT_BLOCKS or reason.startswith(("RISK_", "volume_below_min"))
+
+    def _retry_transient_blocks(self) -> bool:
+        """``lebprime_v3_4_0.retry_transient_blocks`` (default false): also re-try a NEW zone whose first order was refused
+        for a passing reason. More orders than today, so it is a choice and not a fix."""
+        return bool(self._strategy_config().get("retry_transient_blocks", False))
 
     def _window_restorable(self, entry: dict[str, Any]) -> bool:
         reason = str(entry.get("failure_reason") or "")
@@ -1831,7 +1882,11 @@ class LebPrimeLiveService:
             # Rows cancelled before the reason was recorded: a cancel confirmed inside a window was that window's.
             closed = pd.to_datetime(entry.get("broker_closed_at"), utc=True, errors="coerce")
             return not reason and not pd.isna(closed) and self._rollover_reason(closed.to_pydatetime()) is not None
-        return status == "BLOCKED_PRECHECK" and reason in RESTORABLE_REASONS and not entry.get("mt5_order_ticket")
+        if entry.get("mt5_order_ticket"):
+            return False
+        if status in {"BLOCKED_PRECHECK", "RISK_BLOCKED"} and self._retry_transient_blocks() and self._is_transient_block(reason):
+            return True
+        return status == "BLOCKED_PRECHECK" and reason in RESTORABLE_REASONS
 
     # ------------------------------------------------------------------ orphaned broker orders / positions
     def _engine_owned_zones(self) -> dict[str, dict[str, ZoneRecord]]:
@@ -2103,13 +2158,14 @@ class LebPrimeLiveService:
         configured = self._strategy_config().get("pending_resize", {})
         merged = {**PENDING_RESIZE_DEFAULTS, **(configured if isinstance(configured, dict) else {})}
         return {"enabled": bool(merged["enabled"]), "tolerance_pct": max(0.0, float(merged["tolerance_pct"])),
-                "min_distance_r": max(0.0, float(merged["min_distance_r"]))}
+                "min_distance_r": max(0.0, float(merged["min_distance_r"])), "allow_grow": bool(merged["allow_grow"])}
 
     def _resize_pending_to_balance(self, now: datetime) -> int:
         """Cancel every bot pending order whose lot is more than tolerance_pct above the lot the CURRENT balance gives
         (same sizing as placement), so the restore loop re-places it with the right lot in the same scan.
 
-        * Only shrinks: an order sized on a lower balance is left alone (no upsizing while it waits).
+        * Only shrinks by default. ``pending_resize.allow_grow`` true also replaces an order whose lot is more than
+          tolerance_pct BELOW the lot the current balance gives.
         * An order whose entry is within min_distance_r x its stop distance of the price is left for this round:
           cancelling and re-placing it right at the price could miss the fill.
         * When even the broker minimum lot is too much risk for the balance (the placement rule), the order is
@@ -2164,11 +2220,13 @@ class LebPrimeLiveService:
                     continue
                 sizing, _, _ = self._size_entry(context, zone, int(entry.get("entry_number") or 1), order.price, spec, account, reduced_risk)
                 target = float(sizing.get("volume") or 0.0) if sizing.get("valid") else 0.0
-                if target > 0 and order.volume <= target * (1.0 + cfg["tolerance_pct"] / 100.0) + 1e-9:
+                tolerance = cfg["tolerance_pct"] / 100.0
+                grow = cfg["allow_grow"] and target > 0 and order.volume < target * (1.0 - tolerance) - 1e-9
+                if target > 0 and order.volume <= target * (1.0 + tolerance) + 1e-9 and not grow:
                     continue
                 self._log("lebprime_pending_resize", {"context": context.key, "zone_id": zone.engine_zone_id, "ticket": ticket,
                                                        "volume": order.volume, "target_volume": target, "balance": float(getattr(account, "balance", 0.0) or 0.0),
-                                                       "reason": "LOT_ABOVE_BALANCE" if target > 0 else str(sizing.get("reason_code") or sizing.get("reason"))}, level="WARNING")
+                                                       "reason": "LOT_BELOW_BALANCE" if grow else "LOT_ABOVE_BALANCE" if target > 0 else str(sizing.get("reason_code") or sizing.get("reason"))}, level="WARNING")
                 result = self._cancel_broker_entry(context, SimpleZone(zone.engine_zone_id), entry, "RISK_RESIZE")
                 cancelled += int(bool(result.get("ok")))
         return cancelled
