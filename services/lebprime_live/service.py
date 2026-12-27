@@ -202,6 +202,11 @@ class LebPrimeLiveService:
         # Position ticket -> {"risk", "fill", "side", "peak_r"} for the profit lock (see manage_profit_lock).
         self._lock_state: dict[str, dict[str, Any]] = {}
         self._last_lock_check = 0.0
+        # Logical symbol -> {"until", "quote"}: the broker refused with "market closed"; nothing is sent until then or
+        # until a new quote arrives.
+        self._market_closed: dict[str, dict[str, Any]] = {}
+        # Position ticket -> a close the engine asked for and the broker has not confirmed (see _retry_pending_closes).
+        self._pending_closes: dict[str, dict[str, Any]] = {}
         # Called after every context of a scan (main.py keeps the watchdog heartbeat fresh with it).
         self.progress_callback: Callable[[], None] | None = None
         self.last_scan_seconds: float | None = None
@@ -1625,6 +1630,22 @@ class LebPrimeLiveService:
             return "WEEKEND_GUARD"
         if start <= minute < end:
             return "ROLLOVER_GUARD"
+        if self._holiday_window(ny, cfg) is not None:
+            return "ROLLOVER_GUARD"
+        return None
+
+    @staticmethod
+    def _holiday_window(ny: datetime, cfg: dict[str, Any]) -> dict[str, Any] | None:
+        """``rollover_guard.holiday_windows`` (default none): early closes and holidays, in New York time:
+        [{"start": "2026-12-31T16:00", "end": "2027-01-03T18:15", "close_positions": false}]. Resting orders are pulled
+        at the start, while the market still accepts the cancel, and re-placed after the end."""
+        local = ny.replace(tzinfo=None)
+        for item in cfg.get("holiday_windows") or []:
+            try:
+                if datetime.fromisoformat(str(item["start"])) <= local < datetime.fromisoformat(str(item["end"])):
+                    return item
+            except (KeyError, TypeError, ValueError):
+                continue
         return None
 
     def _trade_hours_reason(self, now: datetime) -> str | None:
@@ -1736,8 +1757,10 @@ class LebPrimeLiveService:
         ``lebprime_v3_4_0.max_pending_minutes`` (age since the order was placed). Open positions are closed
         once the weekend window starts (``rollover_guard.close_positions_before_weekend``, default on)."""
         window = self._rollover_reason(now) or self._trade_hours_reason(now)
-        if window == "WEEKEND_GUARD":
-            self._close_positions_before_weekend()
+        cfg = self._strategy_config().get("rollover_guard", {})
+        holiday = self._holiday_window(self._ny(now), cfg if isinstance(cfg, dict) else {}) if window else None
+        if window == "WEEKEND_GUARD" or bool((holiday or {}).get("close_positions")):
+            self._close_positions_before_weekend(now)
         if not window and self.risk_guard.get("blocked") and self._cancel_pending_when_blocked():
             window = RISK_GUARD_REASON
         max_age = int(self._strategy_config().get("max_pending_minutes", 0) or 0)
@@ -1765,7 +1788,50 @@ class LebPrimeLiveService:
         cfg = self._strategy_config().get("risk_limits", {})
         return bool(cfg.get("cancel_pending_when_blocked", False)) if isinstance(cfg, dict) else False
 
-    def _close_positions_before_weekend(self) -> int:
+    def _market_closed_backoff_seconds(self) -> float:
+        cfg = self._strategy_config().get("rollover_guard", {})
+        cfg = cfg if isinstance(cfg, dict) else {}
+        return max(0.0, float(cfg.get("market_closed_backoff_minutes", 15) or 0) * 60.0)
+
+    @staticmethod
+    def _is_market_closed_result(result: Any) -> bool:
+        """True for MT5 TRADE_RETCODE_MARKET_CLOSED (10018) or a "Market closed" reply / error."""
+        retcode = result.get("retcode") if isinstance(result, dict) else getattr(result, "retcode", None)
+        try:
+            if retcode is not None and int(retcode) == MARKET_CLOSED_RETCODE:
+                return True
+        except (TypeError, ValueError):
+            pass
+        return "market closed" in str(result).lower()
+
+    def _quote_stamp(self, logical_symbol: str) -> Any:
+        tick = self._live_tick(self._connector(logical_symbol))
+        return None if tick is None else (self._item_value(tick, "time_msc") or self._item_value(tick, "time"))
+
+    def _market_closed_wait(self, logical_symbol: str, now: datetime | None = None) -> bool:
+        """True while ``logical_symbol`` is in its market-closed back-off: send nothing to the broker.
+
+        A quote newer than the one at the refusal means the market has reopened and ends the wait at once, so stale
+        orders are pulled in the first seconds after the Sunday open and not up to 15 minutes into it."""
+        state = self._market_closed.get(logical_symbol)
+        if state is None or (now or _utc_now()) >= state["until"]:
+            return False
+        stamp = self._quote_stamp(logical_symbol)
+        return stamp is None or stamp == state["quote"]
+
+    def _note_market_closed(self, logical_symbol: str, action: str, ticket: str, now: datetime | None = None) -> None:
+        """Back off after the broker refused with "market closed" (logged once per closed spell, not every cycle)."""
+        first = logical_symbol not in self._market_closed
+        until = (now or _utc_now()) + timedelta(seconds=self._market_closed_backoff_seconds())
+        self._market_closed[logical_symbol] = {"until": until, "quote": self._quote_stamp(logical_symbol)}
+        if first:
+            self._log("lebprime_market_closed_backoff", {"symbol": logical_symbol, "action": action, "ticket": ticket, "retry_after": until.isoformat()}, level="WARNING")
+
+    def _note_market_open(self, logical_symbol: str) -> None:
+        if self._market_closed.pop(logical_symbol, None) is not None:
+            self._log("lebprime_market_closed_backoff_cleared", {"symbol": logical_symbol})
+
+    def _close_positions_before_weekend(self, now: datetime | None = None) -> int:
         """Close the bot's open positions when the weekend window starts (Fri 16:30 New York).
 
         The pending-order guard never touched positions, so a fill shortly before the weekend stayed open over the
@@ -1779,6 +1845,8 @@ class LebPrimeLiveService:
         closed = 0
         seen: set[str] = set()
         for logical_symbol in self._selected_symbols():
+            if self._market_closed_wait(logical_symbol, now):
+                continue
             try:
                 connector = self._connector(logical_symbol)
                 positions = connector.get_bot_positions() if hasattr(connector, "get_bot_positions") else []
@@ -1790,10 +1858,20 @@ class LebPrimeLiveService:
                 if not ticket or ticket in seen:
                     continue
                 seen.add(ticket)
+                if hasattr(connector, "get_tick") and self._live_tick(connector) is None:
+                    # No live quote: already closed (the bot was started on a Saturday or a holiday). The close would
+                    # only be refused, every cycle; the broker stop still protects the position.
+                    self._note_market_closed(logical_symbol, "weekend_close", ticket, now)
+                    break
                 try:
                     ok, result = connector.close_position(self._item_value(position, "ticket", ticket), comment="LP340-WEEKEND")
                 except Exception as exc:
                     ok, result = False, exc
+                if not ok and self._is_market_closed_result(result):
+                    self._note_market_closed(logical_symbol, "weekend_close", ticket, now)
+                    break
+                if ok:
+                    self._note_market_open(logical_symbol)
                 closed += int(bool(ok))
                 self._log("lebprime_weekend_close", {"symbol": logical_symbol, "ticket": ticket, "ok": bool(ok), "result": str(result)}, level="WARNING" if ok else "ERROR")
         return closed
@@ -2466,7 +2544,7 @@ class LebPrimeLiveService:
         broker holds is the broker's job. Each retry closes at market if price has traded through the engine
         stop, sends the engine stop if the broker accepts it now, or tightens the clamped stop as price moves
         away. The trail itself is unchanged: it still only moves on candle closes in the engine."""
-        lock_actions = self._run_profit_lock_safely(force=force)
+        lock_actions = self._run_profit_lock_safely(force=force) + self._retry_pending_closes(force=force)
         if not self._pending_stops or not self.started or not self.live_requested:
             return lock_actions
         clock = time.monotonic()
@@ -2504,6 +2582,37 @@ class LebPrimeLiveService:
                 failures = 0 if action.get("ok", False) else int(item.get("failures", 0)) + 1
                 delay = STOP_MANAGER_INTERVAL_SECONDS if not failures else min(STOP_MANAGER_MAX_BACKOFF_SECONDS, STOP_MANAGER_INTERVAL_SECONDS * 2 ** failures)
                 item.update({"failures": failures, "next_try": clock + delay})
+        return actions
+
+    def _retry_pending_closes(self, *, force: bool = False) -> list[dict[str, Any]]:
+        """Send again a close the engine asked for (SL_HIT, TP2_HIT, EARLY_EXIT ...) and the broker did not confirm.
+
+        The exit event is processed once, so one refused close (requote, lost connection, market closed) left the
+        position open until its broker stop. Retried with a growing delay until the position is gone."""
+        actions: list[dict[str, Any]] = []
+        clock = time.monotonic()
+        for ticket, item in list(self._pending_closes.items()):
+            if not self.started or not self.live_requested or (not force and item["next_try"] > clock) or self._market_closed_wait(item["logical_symbol"]):
+                continue
+            action: dict[str, Any] = {"action": "close_position", "ticket": ticket, "context": item["context_key"], "zone_id": item["zone_id"], "source": "close_retry", "ok": False}
+            try:
+                connector = self._connector(item["logical_symbol"])
+                if all(str(self._item_value(position, "ticket", "") or "") != ticket for position in connector.get_bot_positions()):
+                    self._pending_closes.pop(ticket, None)
+                    continue
+                ok, result = connector.close_position(ticket, comment=item["comment"])
+                action.update({"ok": bool(ok), "result": str(result)})
+                if not ok and self._is_market_closed_result(result):
+                    self._note_market_closed(item["logical_symbol"], "close_position", ticket)
+            except Exception as exc:
+                action["error"] = str(exc)
+            actions.append(action)
+            self._log("lebprime_close_retry", action, level="WARNING" if action["ok"] else "ERROR")
+            if action["ok"]:
+                self._pending_closes.pop(ticket, None)
+                continue
+            item["failures"] += 1
+            item["next_try"] = clock + min(STOP_MANAGER_MAX_BACKOFF_SECONDS, STOP_MANAGER_INTERVAL_SECONDS * 2 ** item["failures"])
         return actions
 
     def _profit_lock_config(self) -> dict[str, Any]:
@@ -2741,13 +2850,25 @@ class LebPrimeLiveService:
                     actions.append({"action": "close_position", "ticket": str(getattr(position, "ticket", "")), "ok": bool(ok), "result": str(result)})
                 except Exception as exc:
                     actions.append({"action": "close_position", "ticket": str(getattr(position, "ticket", "")), "ok": False, "error": str(exc)})
+                if not actions[-1]["ok"]:
+                    self._pending_closes[str(getattr(position, "ticket", ""))] = {
+                        "logical_symbol": context.logical_symbol, "context_key": context.key, "zone_id": zone.engine_zone_id,
+                        "comment": f"LP340-{event_type}", "failures": 1, "next_try": time.monotonic() + STOP_MANAGER_INTERVAL_SECONDS}
         return actions
 
     def _cancel_broker_entry(self, context: LiveContext, zone: ZoneRecord, entry: dict[str, Any], reason: str) -> dict[str, Any]:
         connector = self._connector(context.logical_symbol)
         ticket = str(entry.get("mt5_order_ticket") or "")
+        skipped = {"action": "cancel_pending", "order_id": ticket, "entry_number": entry["entry_number"], "ok": False, "skipped": "MARKET_CLOSED"}
+        if self._market_closed_wait(context.logical_symbol):
+            return skipped   # 15,887 refused cancels on 25-27 Dec; an order cannot fill while the market is closed
         try:
             ok, result = connector.cancel_pending_order(ticket)
+            if not ok and self._is_market_closed_result(result):
+                self._note_market_closed(context.logical_symbol, "cancel_pending", ticket)
+                return {**skipped, "result": str(result)}
+            if ok:
+                self._note_market_open(context.logical_symbol)
             confirmed = bool(ok)
             if confirmed and hasattr(connector, "get_pending_orders"):
                 confirmed = not any(str(self._item_value(item, "ticket", "") or "") == ticket for item in connector.get_pending_orders())
