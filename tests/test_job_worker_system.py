@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import asyncio
 import json
 from pathlib import Path
@@ -75,8 +76,11 @@ def test_running_worker_keeps_fresh_heartbeat(tmp_path: Path) -> None:
 
 def test_python_resolver_prefers_proven_current_interpreter_over_launcher(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("utils.shutil.which", lambda name: "C:/Windows/py.exe" if name == "py" else None)
+    # The result must not depend on the tests themselves running inside a virtual environment.
+    monkeypatch.setattr("sys.prefix", sys.base_prefix)
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
     executable, reason = resolve_python_executable(tmp_path)
-    assert Path(executable).resolve() == Path(__import__("sys").executable).resolve()
+    assert Path(executable).resolve() == Path(sys.executable).resolve()
     assert reason == "current interpreter"
 
 
