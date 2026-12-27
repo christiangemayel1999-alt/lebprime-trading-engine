@@ -1999,7 +1999,10 @@ class LebPrimeLiveService:
         bars = [bar for bar in context.engine._bars if pd.Timestamp(bar.timestamp) > bar_start]
         if not bars:
             return None, info
-        best = max(bar.high for bar in bars) if demand else min(bar.low for bar in bars)
+        reached = [bar.high if demand else bar.low for bar in bars]
+        if bool(params.get("mfe_from_fill_close", False)) and pd.Timestamp(bars[0].timestamp) <= fill_time:
+            reached[0] = bars[0].close   # the rest of the fill candle's range may have traded before the fill
+        best = max(reached) if demand else min(reached)
         mfe_r = ((best - fill) if demand else (fill - best)) / risk
         info.update({"best_price": best, "mfe_r": round(mfe_r, 4), "bars_since_fill": len(bars)})
         level: float | None = None
@@ -2403,7 +2406,7 @@ class LebPrimeLiveService:
         side = "BUY" if int(self._item_value(position, "type", 0) or 0) == 0 else "SELL"
         direction = 1.0 if side == "BUY" else -1.0
         fill = float(self._item_value(position, "price_open", 0.0) or entry.get("normalized_price") or entry.get("entry_price") or 0.0)
-        original_sl = float(entry.get("sl") or 0.0)
+        original_sl = self._strategy_stop(entry, fill)
         current_sl = float(self._item_value(position, "sl", 0.0) or 0.0)
         raw_time = self._item_value(position, "time_msc") or self._item_value(position, "time")
         offset = int(getattr(connector, "server_time_offset_seconds", 0) or 0)
@@ -2671,6 +2674,16 @@ class LebPrimeLiveService:
                 self._lock_state.pop(ticket, None)   # position closed
         return actions
 
+    def _strategy_stop(self, entry: dict[str, Any], fill: float) -> float:
+        """The stop that defines 1R for this trade. With the candle-close SL the broker row holds the emergency stop at
+        2R, so +1R was measured as +0.5R and break-even / trail started at twice the distance."""
+        broker_stop = float(entry.get("sl") or 0.0)
+        zone_stop = float((self.repository.zone(str(entry.get("zone_id"))) or {}).get("stop_loss") or 0.0)
+        same_side = (fill - zone_stop) * (fill - broker_stop) > 0
+        if broker_stop and zone_stop and fill and same_side and abs(fill - zone_stop) < 0.98 * abs(fill - broker_stop):
+            return zone_stop
+        return broker_stop
+
     def _lock_entry_for(self, position: Any, entries: list[dict[str, Any]]) -> dict[str, Any] | None:
         ids = {str(self._item_value(position, name, "") or "") for name in ("ticket", "identifier")} - {""}
         comment = str(self._item_value(position, "comment", "") or "")
@@ -2700,7 +2713,7 @@ class LebPrimeLiveService:
             else:
                 side = "BUY" if str(entry.get("side", "")).upper() in {"BUY", "LONG"} else "SELL"
             fill = float(self._item_value(position, "price_open", 0.0) or 0.0) or float(entry.get("normalized_price") or entry.get("entry_price") or 0.0)
-            original_sl = float(entry["sl"])
+            original_sl = self._strategy_stop(entry, fill)
             direction = 1.0 if side == "BUY" else -1.0
             risk = (fill - original_sl) * direction
             if fill <= 0 or original_sl <= 0 or risk <= 0:

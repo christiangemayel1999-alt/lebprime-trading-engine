@@ -1000,14 +1000,19 @@ class LebPrimeEngine(IndicatorEngine):
     def _update_excursions(self, zone: ZoneRecord, bar: Candle, demand: bool) -> None:
         risk = abs(float(zone.entry_price) - float(zone.sl_price)) if zone.entry_price is not None and zone.sl_price is not None else None
         entry = float(zone.entry_price)
+        high, low = bar.high, bar.low
+        if bool(self.parameters.get("mfe_from_fill_close", False)) and zone.activated_bar_index == bar.index:
+            # The fill candle's best price usually traded BEFORE the fill (price came from there to the LIMIT), yet it
+            # counts as profit and can start break-even / trail on a trade that never moved. Only its close is certain.
+            high, low = (bar.close, low) if demand else (high, bar.close)
         if demand:
-            zone.mfe_price = max(float(zone.mfe_price) if zone.mfe_price is not None else bar.high, bar.high)
-            zone.mae_price = min(float(zone.mae_price) if zone.mae_price is not None else bar.low, bar.low)
+            zone.mfe_price = max(float(zone.mfe_price) if zone.mfe_price is not None else high, high)
+            zone.mae_price = min(float(zone.mae_price) if zone.mae_price is not None else low, low)
             zone.mfe_points = max(0.0, float(zone.mfe_price) - entry)
             zone.mae_points = max(0.0, entry - float(zone.mae_price))
         else:
-            zone.mfe_price = min(float(zone.mfe_price) if zone.mfe_price is not None else bar.low, bar.low)
-            zone.mae_price = max(float(zone.mae_price) if zone.mae_price is not None else bar.high, bar.high)
+            zone.mfe_price = min(float(zone.mfe_price) if zone.mfe_price is not None else low, low)
+            zone.mae_price = max(float(zone.mae_price) if zone.mae_price is not None else high, high)
             zone.mfe_points = max(0.0, entry - float(zone.mfe_price))
             zone.mae_points = max(0.0, float(zone.mae_price) - entry)
         if risk:
@@ -1446,10 +1451,11 @@ class LebPrimeEngine(IndicatorEngine):
                 # The broker-side stop is live from the moment Entry 1 fills. With the candle-close
                 # rule the SL itself is only judged from the next candle (as in Pine); the emergency
                 # stop still protects the fill candle.
-                broker_stop = hard_stop if close_mode else stop
+                fill_close_mode = close_mode or self._vss3_close_stop()   # vss3_close_stop waits for a close too
+                broker_stop = hard_stop if fill_close_mode else stop
                 if broker_stop is not None and touched(broker_stop, True):
                     exit_price = self._stop_exit_price(bar, demand, broker_stop)
-                    reason = "Emergency broker stop touched on the entry candle" if close_mode else "SL touched on the entry candle"
+                    reason = "Emergency broker stop touched on the entry candle" if fill_close_mode else "SL touched on the entry candle"
                     self._finish_live(zone, bar, "SL_HIT", exit_price, exit_price, reason)
                 elif self._momentum_against(demand):
                     self._finish_live(zone, bar, "EARLY_EXIT", bar.close, bar.close, "Failed retest: momentum against at the fill candle close")
