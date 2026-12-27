@@ -6,6 +6,7 @@ import copy
 import hashlib
 import math
 import os
+import shutil
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -264,10 +265,17 @@ class LebPrimeLiveService:
         existing = self.contexts
         contexts: dict[str, LiveContext] = {}
         parameters = self._parameters()
+        requested = self.__dict__.setdefault("_context_parameters", {})
+        changed: list[str] = []
         for logical_symbol in self._selected_symbols():
             mapping = resolve_symbol(logical_symbol)
             for timeframe in self._timeframes_for(logical_symbol):
                 key = f"{logical_symbol}-{timeframe}"
+                wanted = self._parameters_for_timeframe(parameters, timeframe)
+                if key in existing and requested.get(key) != wanted:
+                    changed.append(key)
+                elif key not in existing:
+                    requested[key] = wanted
                 contexts[key] = existing.get(key) or LiveContext(
                     logical_symbol=logical_symbol,
                     mt5_symbol=mapping.mt5_symbol,
@@ -277,10 +285,26 @@ class LebPrimeLiveService:
                     ),
                 )
         self.contexts = contexts
+        if changed:
+            # A running engine keeps the parameters it was built with; the reload used to look applied and was not.
+            self._log("lebprime_restart_required", {"reason": "ENGINE_PARAMETERS_CHANGED", "contexts": changed}, level="WARNING")
+        removed = [key for key in existing if key not in contexts]
+        if removed:
+            symbols = {existing[key].logical_symbol for key in removed}
+            live = [str(entry.get("mt5_order_ticket")) for symbol in symbols for entry in self.repository.broker_entries_for_symbol(symbol, ("PLACING", "PENDING", "FILLED"))
+                    if str(entry.get("context_key")) in removed]
+            if live:
+                self._log("lebprime_removed_context_has_orders", {"contexts": removed, "order_tickets": live, "action": "these keep only their broker stop; close or cancel them, or add the market back"}, level="ERROR")
 
     def refresh_config(self, config: dict[str, Any]) -> None:
         was_enabled = self.enabled
         self.config = config
+        for connector in self.connectors.values():
+            # Only the XAUUSD connector (shared with main.py) got the new settings; the others kept the old ones.
+            symbol = getattr(connector, "symbol", None)
+            if symbol and isinstance(config.get("mt5"), dict) and hasattr(connector, "mt5_config"):
+                own = {**config, "mt5": {**config["mt5"], "symbol": symbol}}
+                connector.config, connector.mt5_config = own, own["mt5"]
         self._build_contexts()
         if was_enabled and not self.enabled:
             self.started = False
@@ -466,7 +490,10 @@ class LebPrimeLiveService:
             finally:
                 context.last_scan_time = now.isoformat()
                 context.heartbeat = now.isoformat()
-                self._persist_context(context, now)
+                try:
+                    self._persist_context(context, now)
+                except Exception as exc:   # full disk: a status row must not end the scan and leave open trades unmanaged
+                    self._log("lebprime_context_persist_failed", {"context": context.key, "error": str(exc)}, level="ERROR")
             self._run_stop_manager_safely()
             self._report_progress()
         self._refresh_spread_status(now)
@@ -762,6 +789,8 @@ class LebPrimeLiveService:
         self._execute_primary(context, zone, payload)
 
     def _preflight(self, context: LiveContext, connector: Any) -> tuple[bool, str, Any | None]:
+        if not self._disk_ok():
+            return False, DISK_FULL_REASON, None
         if not connector.is_connected() and not connector.ensure_connection():
             return False, "MT5_NOT_CONNECTED", None
         account = connector.get_account_info()
@@ -787,6 +816,15 @@ class LebPrimeLiveService:
             if len(positions) + len(pending_orders) >= max_symbol_exposure:
                 return False, "SYMBOL_EXPOSURE_LIMIT", account
         return True, "OK", account
+
+    def _disk_ok(self) -> bool:
+        """False when under ``lebprime_v3_4_0.min_free_disk_mb`` (default 200) is left where the bot's database lives:
+        an order the bot cannot write down is an order it cannot manage after a restart (25 Dec 2026, disk full)."""
+        minimum = float(self._strategy_config().get("min_free_disk_mb", 200) or 0)
+        try:
+            return minimum <= 0 or shutil.disk_usage(self.repository.db_path.parent).free >= minimum * 1024 * 1024
+        except OSError:
+            return True
 
     def _spread_limit(self, logical_symbol: str, broker_symbol: str | None = None) -> float:
         strategy = self._strategy_config()

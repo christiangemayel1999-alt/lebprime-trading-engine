@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import subprocess
 import ctypes
@@ -71,6 +72,19 @@ class ControlStateService:
         ensure_directory(self.path.parent)
         self._lock_path = self.path.parent / ".control_state.lock"
         ensure_directory(self._lock_path.parent)
+        self._last_good: dict[str, Any] | None = None
+
+    def _read(self) -> dict[str, Any]:
+        """The saved state. A file that exists but cannot be read is not the same as "no file": the defaults say
+        "not paused, no kill switch", so a read error silently lifted a Pause. The last good state is kept, and
+        without one the bot counts as paused."""
+        if not self.path.exists():
+            return default_control_state()
+        state = load_json(self.path, None)
+        if not isinstance(state, dict):
+            return copy.deepcopy(self._last_good) if self._last_good is not None else {**default_control_state(), "execution_paused": True}
+        self._last_good = copy.deepcopy(state)
+        return state
 
     @contextmanager
     def _acquire_lock(self, timeout_seconds: float = 5.0):
@@ -130,7 +144,7 @@ class ControlStateService:
         is writing, preventing partial reads.
         """
         with self._acquire_lock():
-            return self._merge_defaults(load_json(self.path, default_control_state()))
+            return self._merge_defaults(self._read())
 
     def save(self, state: dict[str, Any]) -> dict[str, Any]:
         """Persist control state atomically with file-level lock.
@@ -149,7 +163,7 @@ class ControlStateService:
         Read-modify-write is atomic thanks to the file lock.
         """
         with self._acquire_lock():
-            state = self._merge_defaults(load_json(self.path, default_control_state()))
+            state = self._merge_defaults(self._read())
             self._deep_merge(state, updates)
             merged = self._merge_defaults(state)
             save_json_atomic(self.path, merged)
@@ -158,7 +172,7 @@ class ControlStateService:
     def mark_command(self, command: str, actor: str, **extra: Any) -> dict[str, Any]:
         """Record the latest dashboard command atomically."""
         with self._acquire_lock():
-            state = self._merge_defaults(load_json(self.path, default_control_state()))
+            state = self._merge_defaults(self._read())
             state["last_command"] = command
             state["last_command_at"] = utc_now().isoformat()
             state["last_command_by"] = actor
@@ -170,7 +184,7 @@ class ControlStateService:
     def mark_process_started(self, pid: int, mode: str) -> dict[str, Any]:
         """Mark the bot process as started atomically."""
         with self._acquire_lock():
-            state = self._merge_defaults(load_json(self.path, default_control_state()))
+            state = self._merge_defaults(self._read())
             normalized_mode = normalize_trading_mode(mode)
             state["desired_state"] = "RUNNING"
             state["bot_running"] = True
@@ -188,7 +202,7 @@ class ControlStateService:
     def mark_process_stopped(self, reason: str | None = None) -> dict[str, Any]:
         """Mark the bot process as stopped atomically."""
         with self._acquire_lock():
-            state = self._merge_defaults(load_json(self.path, default_control_state()))
+            state = self._merge_defaults(self._read())
             state["desired_state"] = "STOPPED"
             state["bot_running"] = False
             state["bot_pid"] = None
@@ -205,7 +219,7 @@ class ControlStateService:
     def record_runtime_snapshot(self, snapshot: dict[str, Any]) -> dict[str, Any]:
         """Persist runtime status from the bot loop atomically."""
         with self._acquire_lock():
-            state = self._merge_defaults(load_json(self.path, default_control_state()))
+            state = self._merge_defaults(self._read())
             runtime = state.setdefault("runtime", {})
             # Operator-owned flags: the dashboard/Telegram write them and the bot only reads them. The bot's
             # heartbeat used to write its in-memory copy back here, which silently undid a Pause pressed
