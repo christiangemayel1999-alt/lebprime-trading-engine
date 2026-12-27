@@ -194,6 +194,8 @@ class LebPrimeLiveService:
         # Position ticket -> {"risk", "fill", "side", "peak_r"} for the profit lock (see manage_profit_lock).
         self._lock_state: dict[str, dict[str, Any]] = {}
         self._last_lock_check = 0.0
+        # Called after every context of a scan (main.py keeps the watchdog heartbeat fresh with it).
+        self.progress_callback: Callable[[], None] | None = None
         self.last_scan_seconds: float | None = None
         self.last_scan_bars = 0
         self._build_contexts()
@@ -329,6 +331,23 @@ class LebPrimeLiveService:
         self._log("lebprime_v3_4_0_started", {"contexts": len(self.contexts), "execution_mode": "LIVE" if self.live_requested else "DRY"})
         return True, "STARTED"
 
+    def _live_tick(self, connector: Any) -> Any | None:
+        """The current tick without waiting, or None (market closed / no quote). Never raises."""
+        try:
+            if hasattr(connector, "get_latest_tick"):
+                return connector.get_latest_tick()
+            return connector.get_tick() if hasattr(connector, "get_tick") else None
+        except Exception:
+            return None
+
+    def _report_progress(self) -> None:
+        """Tell the runner the scan is alive (its heartbeat), so a long scan is not mistaken for a hang."""
+        if self.progress_callback is not None:
+            try:
+                self.progress_callback()
+            except Exception as exc:
+                self._log("lebprime_progress_heartbeat_failed", {"error": str(exc)}, level="WARNING")
+
     def _log(self, event_type: str, payload: dict[str, Any], level: str = "INFO") -> None:
         if hasattr(self.logger, "structured"):
             self.logger.structured(event_type, payload, level=level)
@@ -433,6 +452,7 @@ class LebPrimeLiveService:
                 context.heartbeat = now.isoformat()
                 self._persist_context(context, now)
             self._run_stop_manager_safely()
+            self._report_progress()
         self._refresh_spread_status(now)
         if self.live_requested:
             self._reconcile_broker_execution(now)
@@ -1926,7 +1946,7 @@ class LebPrimeLiveService:
         for logical_symbol in symbols:
             try:
                 connector = self._connector(logical_symbol)
-                tick = connector.get_tick() if hasattr(connector, "get_tick") else None
+                tick = self._live_tick(connector)
                 if tick is None:
                     continue
                 bid = float(self._item_value(tick, "bid", 0.0) or 0.0)
@@ -1979,7 +1999,7 @@ class LebPrimeLiveService:
             mids: dict[str, float] = {}
             for logical_symbol in symbols:
                 connector = self._connector(logical_symbol)
-                tick = connector.get_tick() if hasattr(connector, "get_tick") else None
+                tick = self._live_tick(connector)   # one closed or quiet symbol must not cancel the whole check
                 if tick is not None:
                     symbol = str(connector.get_symbol_spec().get("symbol") or getattr(connector, "symbol", logical_symbol))
                     mids[symbol] = (float(self._item_value(tick, "bid", 0.0) or 0.0) + float(self._item_value(tick, "ask", 0.0) or 0.0)) / 2.0
@@ -2057,7 +2077,7 @@ class LebPrimeLiveService:
             connector = self._connector(logical_symbol)
             try:
                 spec = connector.get_symbol_spec()
-                tick = connector.get_tick() if hasattr(connector, "get_tick") else None
+                tick = self._live_tick(connector)
             except Exception as exc:
                 self._log("lebprime_pending_resize_failed", {"symbol": logical_symbol, "error": str(exc)}, level="ERROR")
                 continue
@@ -2396,9 +2416,13 @@ class LebPrimeLiveService:
             connector = self._connector(logical_symbol)
             try:
                 positions = connector.get_bot_positions() if hasattr(connector, "get_bot_positions") else []
-                tick = connector.get_tick() if hasattr(connector, "get_tick") else None
             except Exception as exc:
                 self._log("lebprime_profit_lock_failed", {"symbol": logical_symbol, "error": str(exc)}, level="ERROR")
+                continue
+            # Only an open position needs a price. No live quote = market closed: the broker holds the stop.
+            tick = self._live_tick(connector) if positions else None
+            if positions and tick is None:
+                seen.update(str(self._item_value(item, "ticket", "") or "") for item in positions)
                 continue
             for position in positions or []:
                 ticket = str(self._item_value(position, "ticket", "") or "")

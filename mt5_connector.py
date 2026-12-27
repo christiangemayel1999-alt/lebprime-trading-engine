@@ -104,6 +104,9 @@ def _range_to_estimated_bar_count(
     return max(int(min_rows), estimated + buffer)
 
 
+TICK_PROBLEM_LOG_SECONDS = 60.0
+
+
 class MT5Connector:
     """Handle MT5 initialization, diagnostics, data retrieval, and trade operations."""
 
@@ -1088,17 +1091,64 @@ class MT5Connector:
             "time": tick_timestamp,
         }
 
+    def _max_quote_age_seconds(self) -> float:
+        """Oldest quote that still counts as live: ``mt5.max_quote_age_seconds`` (default 300).
+
+        ``max_tick_age_seconds`` (5) never did its job: the age compared UTC with a broker-time stamp 2-3 h ahead, so
+        a quote frozen for up to 2-3 h passed. A real 5 s limit would block every quiet symbol; five minutes catches a
+        closed market or a frozen feed. A larger ``max_tick_age_seconds`` still wins."""
+        configured = max(0.0, float(self.mt5_config.get("max_tick_age_seconds", 5)))
+        return max(configured, float(self.mt5_config.get("max_quote_age_seconds", 300) or 0.0))
+
+    def _tick_age_seconds(self, tick: Any) -> float | None:
+        """Age of a tick in real seconds. MT5 stamps ticks with broker-server time, so the server offset is removed."""
+        raw = getattr(tick, "time_msc", None)
+        if raw:
+            stamp = float(raw) / 1000.0
+        elif getattr(tick, "time", None):
+            stamp = float(tick.time)
+        else:
+            return None
+        offset = self._rule_server_offset_seconds()
+        if offset is None:
+            offset = self.server_time_offset_seconds
+        return max(0.0, utc_now().timestamp() + float(offset or 0) - stamp)
+
+    def _log_tick_problem(self, payload: dict[str, Any]) -> None:
+        """At most one WARNING a minute per reason (a closed market wrote 518,239 of these lines in two days)."""
+        logged = self.__dict__.setdefault("_tick_problem_logged", {})
+        reason, now = str(payload.get("execution_blocked_reason")), time.monotonic()
+        if reason in logged and now - logged[reason] < TICK_PROBLEM_LOG_SECONDS:
+            return
+        logged[reason] = now
+        self.logger.structured("mt5_tick_fetch", payload, level="WARNING")
+
+    def get_latest_tick(self) -> Any | None:
+        """One attempt, no waiting: the live tick, or None when there is none (closed market, frozen feed, error).
+
+        For the 1.5 s stop loop and the per-scan checks, which simply run again a moment later."""
+        try:
+            tick = self._call_mt5("symbol_info_tick", mt5.symbol_info_tick, self.symbol)
+        except RuntimeError:
+            return None
+        if tick is None or float(getattr(tick, "bid", 0.0) or 0.0) <= 0 or float(getattr(tick, "ask", 0.0) or 0.0) <= 0:
+            return None
+        age = self._tick_age_seconds(tick)
+        if age is not None and age > self._max_quote_age_seconds():
+            return None
+        self._update_server_time_offset(getattr(tick, "time", None))
+        return tick
+
     def get_tick_with_retry(self) -> tuple[Any | None, str | None]:
         """Fetch a valid trade tick with retries and explicit failure reasons."""
         retries = max(1, int(self.mt5_config.get("tick_retries", 5)))
         retry_delay = max(0.0, float(self.mt5_config.get("tick_retry_delay_seconds", 0.4)))
-        max_tick_age_seconds = max(0.0, float(self.mt5_config.get("max_tick_age_seconds", 5)))
+        max_tick_age_seconds = self._max_quote_age_seconds()
 
         for attempt in range(1, retries + 1):
             tick = self._call_mt5("symbol_info_tick", mt5.symbol_info_tick, self.symbol)
             if tick is None:
-                self.logger.structured(
-                    "mt5_tick_fetch",
+                self._log_tick_problem(
                     {
                         "symbol": self.symbol,
                         "attempt": attempt,
@@ -1106,21 +1156,14 @@ class MT5Connector:
                         "execution_blocked_reason": "no_tick_data",
                         "last_error": self._mt5_last_error(),
                     },
-                    level="WARNING",
                 )
             else:
                 bid = float(getattr(tick, "bid", 0.0) or 0.0)
                 ask = float(getattr(tick, "ask", 0.0) or 0.0)
-                tick_time = getattr(tick, "time_msc", None)
-                tick_age_seconds: float | None = None
-                if tick_time:
-                    tick_age_seconds = max(0.0, (utc_now().timestamp() * 1000.0 - float(tick_time)) / 1000.0)
-                elif getattr(tick, "time", None):
-                    tick_age_seconds = max(0.0, utc_now().timestamp() - float(tick.time))
+                tick_age_seconds = self._tick_age_seconds(tick)
 
                 if bid <= 0 or ask <= 0:
-                    self.logger.structured(
-                        "mt5_tick_fetch",
+                    self._log_tick_problem(
                         {
                             "symbol": self.symbol,
                             "attempt": attempt,
@@ -1128,11 +1171,9 @@ class MT5Connector:
                             "execution_blocked_reason": "invalid_tick",
                             "tick": self._tick_snapshot(tick),
                         },
-                        level="WARNING",
                     )
                 elif tick_age_seconds is not None and tick_age_seconds > max_tick_age_seconds:
-                    self.logger.structured(
-                        "mt5_tick_fetch",
+                    self._log_tick_problem(
                         {
                             "symbol": self.symbol,
                             "attempt": attempt,
@@ -1141,8 +1182,12 @@ class MT5Connector:
                             "tick_age_seconds": round(tick_age_seconds, 3),
                             "tick": self._tick_snapshot(tick),
                         },
-                        level="WARNING",
                     )
+                    if tick_age_seconds > max_tick_age_seconds + retries * retry_delay:
+                        # Minutes or hours old: the market is closed or the feed is frozen, and another two seconds
+                        # of retries cannot help. Waiting them out for every symbol between every context made one
+                        # scan take ~300 s with the market closed, and the watchdog restarted the bot in a loop.
+                        break
                 else:
                     self._update_server_time_offset(getattr(tick, "time", None))
                     if self.execution_verbosity == "detailed":

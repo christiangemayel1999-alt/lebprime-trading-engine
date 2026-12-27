@@ -49,6 +49,9 @@ from trading_bot.storage.repositories.journal import JournalRepository
 from utils import load_json, load_runtime_config, next_cycle_sleep_seconds, normalize_trading_mode, price_to_pips, to_utc, utc_now
 
 
+PROGRESS_HEARTBEAT_SECONDS = 15.0
+
+
 class TradingBot:
     """Production-grade MT5 trading bot with explicit strategy, risk, and journaling layers."""
 
@@ -176,6 +179,8 @@ class TradingBot:
             risk_manager=self.risk_manager,
             risk_state=self.state,
         )
+        self._last_progress_heartbeat = 0.0
+        self.lebprime_v3_4_0.progress_callback = self._write_progress_heartbeat
         self.journal_repository = JournalRepository(self.logger, self.trade_journal)
         self.live_lifecycle = LivePositionLifecycleManager(
             config=self.config,
@@ -870,6 +875,18 @@ class TradingBot:
                 "resolved_runtime": self.config_manager.resolved_runtime_snapshot(self.config),
             }
         )
+
+    def _write_progress_heartbeat(self) -> None:
+        """Refresh the watchdog heartbeat while a scan is still working through its contexts (at most every 15 s).
+
+        The full heartbeat is only written when a cycle ends. The first scan after a restart downloads every
+        context's history and takes minutes, so the watchdog (stale after 5 min) restarted a healthy bot in the
+        middle of it. A real hang still goes stale: this runs only when a context has finished."""
+        now = time.monotonic()
+        if self._last_progress_heartbeat and now - self._last_progress_heartbeat < PROGRESS_HEARTBEAT_SECONDS:
+            return
+        self._last_progress_heartbeat = now
+        self.control_state.record_runtime_snapshot({"bot_pid": os.getpid(), "heartbeat_at": utc_now().isoformat()})
 
     def _degraded_state(self) -> dict[str, Any]:
         """Return the mutable degraded-mode state payload."""
