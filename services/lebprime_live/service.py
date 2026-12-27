@@ -134,6 +134,7 @@ class LiveContext:
     heartbeat: str | None = None
     status: str = "IDLE"
     event_cursor: int = 0
+    event_failures: int = 0
     candidate_cursor: int = 0
     bootstrapped: bool = False
     historical_active_trades: int = 0
@@ -145,6 +146,8 @@ class LiveContext:
         return f"{self.logical_symbol}-{self.timeframe}"
 
 
+MARKET_CLOSED_RETCODE = 10018   # MT5 TRADE_RETCODE_MARKET_CLOSED
+AMBIGUOUS_SEND_REASON = "order_send_outcome_unknown"   # mt5_connector: the send may or may not have reached the broker
 ORDER_WINDOW_REASONS = {"ROLLOVER_GUARD", "WEEKEND_GUARD", "OUTSIDE_TRADE_HOURS"}
 WINDOW_CANCEL_PREFIX = "WINDOW_CANCELLED:"
 # Exposure rules (``lebprime_v3_4_0.risk_cap``): an order skipped or cancelled for these reasons is re-tried by the
@@ -158,8 +161,13 @@ RISK_GUARD_REASON = "RISK_GUARD"
 # the volume of a pending order) and the restore loop re-places it at once, sized on the current balance.
 PENDING_RESIZE_DEFAULTS = {"enabled": True, "tolerance_pct": 10.0, "min_distance_r": 0.3}
 PENDING_RESIZE_CHECK_SECONDS = 15
-RESTORABLE_REASONS = ORDER_WINDOW_REASONS | EXPOSURE_REASONS | {RISK_GUARD_REASON}
+# The loss limits could not be computed yet (no broker answer since the start); re-tried by the restore loop.
+RISK_STATE_REASON = "LOSS_LIMITS_UNKNOWN"
+DISK_FULL_REASON = "DISK_ALMOST_FULL"
+RESTORABLE_REASONS = ORDER_WINDOW_REASONS | EXPOSURE_REASONS | {RISK_GUARD_REASON, RISK_STATE_REASON, DISK_FULL_REASON}
+TRANSIENT_BLOCKS = {"spread_too_wide", "SPREAD_CHECK_FAILED", "margin_constraint", "fitted_volume_ratio_below_min", "MT5_NOT_CONNECTED", "TERMINAL_TRADING_NOT_ALLOWED", "ACCOUNT_TRADING_NOT_ALLOWED"}
 RISK_CAP_CHECK_SECONDS = 15
+EVENT_MAX_ATTEMPTS = 20   # scans one failing engine event is retried before it is skipped (~5 minutes)
 WINDOW_RESTORE_PREFIX = "WINDOW_RESTORE_REQUESTED:"
 WINDOW_RESTORE_RETRY_SECONDS = 60
 
@@ -187,7 +195,7 @@ class LebPrimeLiveService:
         self.contexts: dict[str, LiveContext] = {}
         self.started = False
         self.startup_block_reason: str | None = None
-        self.risk_guard: dict[str, Any] = {"blocked": False, "reasons": []}
+        self.risk_guard: dict[str, Any] = {"blocked": False, "reasons": [], "computed": False}
         # Position ticket -> the engine stop the broker does not hold yet (see manage_stops).
         self._pending_stops: dict[str, dict[str, Any]] = {}
         self._last_stop_check = 0.0
@@ -435,6 +443,9 @@ class LebPrimeLiveService:
         for context in self.contexts.values():
             try:
                 frame = self._fetch_frame(context, now)
+                # Healthy again as soon as candles arrive. The old ERROR used to stay until after process_frame, so
+                # every zone found right after one failed fetch was dropped for good as CONTEXT_NOT_HEALTHY.
+                context.status = "HEALTHY"
                 self.process_frame(
                     context.key,
                     frame,
@@ -455,14 +466,17 @@ class LebPrimeLiveService:
             self._report_progress()
         self._refresh_spread_status(now)
         if self.live_requested:
-            self._reconcile_broker_execution(now)
-            self._manage_orphaned_broker_entries(now)
-            self._enforce_risk_cap(now)
-            self._resize_pending_to_balance(now)
-            self._refresh_risk_guard(now)
-            self._apply_order_window_guards(now)
+            stages = [self._reconcile_broker_execution, self._manage_orphaned_broker_entries, self._enforce_risk_cap,
+                      self._resize_pending_to_balance, self._refresh_risk_guard, self._apply_order_window_guards]
             if execution_enabled and not execution_block_reason:
-                self._restore_window_cancelled_zones(now)
+                stages.append(self._restore_window_cancelled_zones)
+            for stage in stages:
+                # One failed stage (a broker error while reconciling) must not skip the loss limit, the risk cap or
+                # the weekend guard behind it.
+                try:
+                    stage(now)
+                except Exception as exc:
+                    self._log("lebprime_scan_stage_failed", {"stage": stage.__name__.strip("_"), "error": str(exc)}, level="ERROR")
         self._persist_runtime_state(True, None, now)
         self.last_scan_seconds = round(time.monotonic() - scan_started, 3)
         self._log("lebprime_scan_completed", {"seconds": self.last_scan_seconds, "contexts": len(self.contexts), "bars_fetched": self.last_scan_bars, "pending_stops": len(self._pending_stops)})
@@ -506,6 +520,8 @@ class LebPrimeLiveService:
             context.historical_active_trades = int(context.engine.metrics().get("active_trades", 0) or 0)
             context.candidate_cursor = len(context.engine._candidate_diagnostics)
             context.event_cursor = len(context.engine.events())
+        elif context.event_cursor < len(context.engine.events()):
+            self._consume_events(context, execute=execute_new, execution_block_reason=execution_block_reason)   # retry
         context.bootstrapped = True
 
     def _frame_is_aligned(self, context: LiveContext, source: pd.DataFrame) -> bool:
@@ -586,10 +602,23 @@ class LebPrimeLiveService:
     def _consume_events(self, context: LiveContext, *, execute: bool, execution_block_reason: str | None) -> None:
         events = context.engine.events()
         zones = {zone.engine_zone_id: zone for zone in context.engine.zones()}
-        for event in events[context.event_cursor :]:
-            zone = zones.get(event.zone_engine_id)
-            if zone is None:
-                continue
+        while context.event_cursor < len(events):
+            event = events[context.event_cursor]
+            try:
+                self._consume_event(context, zones.get(event.zone_engine_id), event, execute=execute, execution_block_reason=execution_block_reason)
+            except Exception as exc:
+                # Retried on the next scan (~15 s). The cursor used to stay behind the whole batch until the next
+                # candle, up to 4 h on H4, and a stop move or an exit waited with it.
+                context.event_failures += 1
+                self._log("lebprime_event_failed", {"context": context.key, "zone_id": event.zone_engine_id, "event": event.event_type,
+                                                     "attempt": context.event_failures, "error": str(exc)}, level="ERROR")
+                if context.event_failures < EVENT_MAX_ATTEMPTS:
+                    raise
+            context.event_failures = 0
+            context.event_cursor += 1
+
+    def _consume_event(self, context: LiveContext, zone: ZoneRecord | None, event: ZoneEvent, *, execute: bool, execution_block_reason: str | None) -> None:
+        if zone is not None:
             if event.event_type == "LIMIT_CREATED":
                 self._register_limit(
                     context, zone, event, execute=execute, historical=False,
@@ -604,7 +633,6 @@ class LebPrimeLiveService:
                     historical=False,
                     execution_block_reason=execution_block_reason,
                 )
-        context.event_cursor = len(events)
 
     @staticmethod
     def _family_id(zone: ZoneRecord) -> str:
@@ -671,6 +699,10 @@ class LebPrimeLiveService:
                     existing_zone["metadata"] = {"migrated_historical_replay": True}
                     self.repository.upsert_zone(existing_zone)
                 self._persist_ineligible_entries(context, zone, existing_zone, "HISTORICAL_REPLAY", historical=True)
+                return
+            if (not historical and execute and self.live_requested and self.started and existing_zone.get("execution_status") == "PRIMARY_PENDING"
+                    and not self.repository.broker_entries_for_zone(zone.engine_zone_id)):
+                self._execute_primary(context, zone, existing_zone)   # the first attempt died on a broker error before any order
                 return
             self._log_pending_skips_for_existing(context, zone, existing_zone)
             return
@@ -1176,7 +1208,7 @@ class LebPrimeLiveService:
             try:
                 result = connector.send_order(request, dry_run=False)
             except Exception as exc:
-                result = {"ok": False, "reason_code": f"ORDER_SEND_ERROR:{exc}"}
+                result = {"ok": False, "reason_code": AMBIGUOUS_SEND_REASON, "error": str(exc)}
             raw_result = (result.get("details") or {}).get("result") or result.get("result") or {}
             if hasattr(raw_result, "_asdict"):
                 raw_result = raw_result._asdict()
@@ -1193,6 +1225,17 @@ class LebPrimeLiveService:
                 },
                 level="INFO" if result.get("ok") else "ERROR",
             )
+            if not result.get("ok") and result.get("reason_code") == AMBIGUOUS_SEND_REASON:
+                # The reply was lost, so the order may be live. Marked "rejected" it had no owner: nothing would cancel,
+                # trail or count it. The row stays PLACING; reconciliation finds the order by its unique comment, or
+                # gives up after 10 minutes. Nothing is resent meanwhile.
+                reserved.update({"failure_reason": "ORDER_SEND_OUTCOME_UNKNOWN", "updated_at": _utc_now().isoformat()})
+                self.repository.upsert_broker_entry(reserved)
+                payload["execution_status"] = "BROKER_PENDING"
+                self.repository.upsert_zone(payload)
+                context.last_execution_error = "ORDER_SEND_OUTCOME_UNKNOWN"
+                self._log("lebprime_order_send_ambiguous", {"context": context.key, "zone_id": zone.engine_zone_id, "entry_number": entry_number, "error": str(result.get("error") or result.get("human_reason") or "")}, level="ERROR")
+                return
             if not result.get("ok"):
                 reserved.update({"broker_status": "REJECTED_BY_BROKER", "failure_reason": str(result.get("reason_code") or "ORDER_SEND_FAILED"), "execution_eligible": 0, "updated_at": _utc_now().isoformat()})
                 self.repository.upsert_broker_entry(reserved)
@@ -1412,11 +1455,15 @@ class LebPrimeLiveService:
             entries = self.repository.broker_entries_for_symbol(logical_symbol, ("PLACING", "PENDING", "ORDER_HISTORY", "FILLED"))
             if not entries:
                 continue
-            connector = self._connector(logical_symbol)
-            open_orders = connector.get_pending_orders() if hasattr(connector, "get_pending_orders") else []
-            positions = connector.get_bot_positions() if hasattr(connector, "get_bot_positions") else []
-            orders_history = connector.get_bot_order_history() if hasattr(connector, "get_bot_order_history") else []
-            deals = connector.get_bot_deal_history() if hasattr(connector, "get_bot_deal_history") else []
+            try:
+                connector = self._connector(logical_symbol)
+                open_orders = connector.get_pending_orders() if hasattr(connector, "get_pending_orders") else []
+                positions = connector.get_bot_positions() if hasattr(connector, "get_bot_positions") else []
+                orders_history = connector.get_bot_order_history() if hasattr(connector, "get_bot_order_history") else []
+                deals = connector.get_bot_deal_history() if hasattr(connector, "get_bot_deal_history") else []
+            except Exception as exc:
+                self._log("lebprime_reconcile_failed", {"symbol": logical_symbol, "error": str(exc)}, level="ERROR")
+                continue
             for entry in entries:
                 ticket = str(entry.get("mt5_order_ticket") or "")
                 comment = str(entry.get("comment") or "")
@@ -1576,6 +1623,10 @@ class LebPrimeLiveService:
             allowed = sides.get(context.logical_symbol) or sides.get(context.mt5_symbol)
             if allowed and str(allowed).upper() not in {"BOTH", side}:
                 return f"SIDE_DISABLED:{side}"
+        if not self.risk_guard.get("computed"):
+            self._refresh_risk_guard(now)
+            if not self.risk_guard.get("computed"):
+                return RISK_STATE_REASON   # limits unknown (broker unreadable since the start): no new order yet
         if self.risk_guard.get("blocked"):
             return "RISK_" + ",".join(self.risk_guard.get("reasons") or ["LIMIT"])
         return self._rollover_reason(now) or self._trade_hours_reason(now)
@@ -1598,6 +1649,11 @@ class LebPrimeLiveService:
             account = connector.get_account_info() if hasattr(connector, "get_account_info") else None
         except Exception as exc:
             self._log("lebprime_risk_guard_failed", {"error": str(exc)}, level="ERROR")
+            return
+        balance = float(getattr(account, "balance", 0.0) or 0.0)
+        if balance <= 0:
+            # A dropped login reads as balance 0. 23 Dec 22:05: that lifted an active daily loss limit. Keep the last answer.
+            self._log("lebprime_risk_guard_failed", {"error": "account balance unavailable", "kept": dict(self.risk_guard)}, level="ERROR")
             return
         offset = self._offset(connector)
         closed: dict[str, dict[str, Any]] = {}

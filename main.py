@@ -365,9 +365,11 @@ class TradingBot:
                     },
                     level="ERROR",
                 )
-                # Mark control state to clear reload request since we handled (even with fallback)
+                # Keep trading on the previous config. The lines below used to run anyway and failed on the missing
+                # new config, which aborted this cycle before any trade was managed.
                 control["request_reload_config"] = False
                 self.control_state.update({"request_reload_config": False})
+                return
 
             self.risk_manager.config = refreshed
             self.risk_engine.config = refreshed
@@ -1193,8 +1195,10 @@ class TradingBot:
             return
         try:
             live_positions = self.connector.get_bot_positions()
-        except Exception:
-            live_positions = []
+        except Exception as exc:
+            # Unknown is not "none": finalizing the open trades now would close them in the journal.
+            self._record_event("WARNING", "startup_positions_unavailable", f"Startup reconciliation skipped: {exc}")
+            return
         live_tickets = {str(getattr(position, "ticket", "")) for position in live_positions}
         unresolved = list(self.database.get_pending_resolution_trades())
         open_rows = list(self.database.get_open_trades())
@@ -1278,8 +1282,9 @@ class TradingBot:
             return {"recovered_missing_open_journal": 0, "pending_resolution": 0}
         try:
             live_positions = self.connector.get_bot_positions()
-        except Exception:
-            live_positions = []
+        except Exception as exc:
+            self._record_event("WARNING", "startup_positions_unavailable", f"Position reconciliation skipped: {exc}")
+            return {"recovered_missing_open_journal": 0, "pending_resolution": 0, "error": str(exc)}
         live_tickets = {str(getattr(position, "ticket", "")) for position in live_positions}
         open_rows = list(self.database.get_open_trades())
         recovered_missing_open_journal = 0

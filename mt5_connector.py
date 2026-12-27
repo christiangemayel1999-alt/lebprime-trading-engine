@@ -107,6 +107,17 @@ def _range_to_estimated_bar_count(
 TICK_PROBLEM_LOG_SECONDS = 60.0
 
 
+# The outcome of the order is unknown: it may be at the broker. TRADE_RETCODE_TIMEOUT / _CONNECTION, and last_error codes
+# of a lost reply (gateway unavailable / timeout / ambiguous; native IPC send, receive, no connection, timeout).
+UNKNOWN_OUTCOME_RETCODES = {10012, 10031}
+UNKNOWN_OUTCOME_ERRORS = {-20001, -20002, -20003, -10001, -10002, -10004, -10005}
+AMBIGUOUS_SEND_REASON = "order_send_outcome_unknown"
+
+
+class BrokerReadError(RuntimeError):
+    """The broker book could not be read (lost connection, timeout). It does not mean the book is empty."""
+
+
 class MT5Connector:
     """Handle MT5 initialization, diagnostics, data retrieval, and trade operations."""
 
@@ -1271,14 +1282,28 @@ class MT5Connector:
         headroom covers any server offset and cannot include anything that has not happened yet."""
         return utc_now() + pd.Timedelta(days=1).to_pytimedelta()
 
+    def _read_book(self, label: str, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Read positions / orders / history. MT5 answers an empty tuple for "none" and None for an error.
+
+        None used to be read as "nothing there", so one lost gateway reply made the bot believe every position was
+        closed: caps saw no exposure, the loss limit lifted, protective stops were dropped and live orders were
+        marked CANCELLED. An error is now raised, and each caller keeps what it knew until the next read."""
+        items = self._call_mt5(label, func, *args, **kwargs)
+        if items is None:
+            error = self._mt5_last_error()
+            if int(error.get("code") or 0) not in (0, 1):   # 1 = RES_S_OK: a real "nothing there"
+                raise BrokerReadError(f"{label} failed: {error.get('code')} {error.get('message')}")
+            return []
+        return items
+
     def get_bot_positions(self) -> list[Any]:
         """Return current bot-managed positions for the configured symbol."""
-        positions = self._call_mt5("positions_get", mt5.positions_get, symbol=self.symbol) or []
+        positions = self._read_book("positions_get", mt5.positions_get, symbol=self.symbol)
         return [p for p in positions if int(getattr(p, "magic", 0)) == int(self.config["mt5"]["magic_number"])]
 
     def get_all_bot_positions(self) -> list[Any]:
         """Return bot-managed positions on every symbol (LebPrime trades several symbols)."""
-        positions = self._call_mt5("positions_get_all", mt5.positions_get) or []
+        positions = self._read_book("positions_get_all", mt5.positions_get)
         return [p for p in positions if int(getattr(p, "magic", 0)) == int(self.config["mt5"]["magic_number"])]
 
     def get_position_by_ticket(self, ticket: int | str) -> Any | None:
@@ -1291,20 +1316,25 @@ class MT5Connector:
 
     def get_pending_orders(self) -> list[Any]:
         """Return current bot-managed pending orders for the configured symbol."""
-        orders = self._call_mt5("orders_get", mt5.orders_get, symbol=self.symbol) or []
+        orders = self._read_book("orders_get", mt5.orders_get, symbol=self.symbol)
         return [o for o in orders if int(getattr(o, "magic", 0)) == int(self.config["mt5"]["magic_number"])]
 
     def get_bot_order_history(self, lookback_days: int = 30) -> list[Any]:
         """Return recent bot-managed order history for restart reconciliation."""
         start_time = utc_now() - pd.Timedelta(days=max(1, int(lookback_days))).to_pytimedelta()
-        orders = self._call_mt5("history_orders_get", mt5.history_orders_get, start_time, self._history_end()) or []
+        orders = self._read_book("history_orders_get", mt5.history_orders_get, start_time, self._history_end())
         return [o for o in orders if int(getattr(o, "magic", 0)) == int(self.config["mt5"]["magic_number"])]
 
     def get_bot_deal_history(self, lookback_days: int = 30) -> list[Any]:
-        """Return recent bot-managed deal history for fill reconciliation."""
+        """Return recent deals of the bot's positions, for fill reconciliation and the loss limits.
+
+        A position closed by hand in MT5 gets an exit deal with magic 0. Filtering on the magic number alone hid
+        that close: the trade stayed FILLED in the bot and its loss never counted toward the loss limits."""
         start_time = utc_now() - pd.Timedelta(days=max(1, int(lookback_days))).to_pytimedelta()
-        deals = self._call_mt5("history_deals_get", mt5.history_deals_get, start_time, self._history_end()) or []
-        return [d for d in deals if int(getattr(d, "magic", 0)) == int(self.config["mt5"]["magic_number"])]
+        deals = self._read_book("history_deals_get", mt5.history_deals_get, start_time, self._history_end())
+        magic = int(self.config["mt5"]["magic_number"])
+        own = {int(getattr(d, "position_id", 0) or 0) for d in deals if int(getattr(d, "magic", 0)) == magic} - {0}
+        return [d for d in deals if int(getattr(d, "magic", 0)) == magic or int(getattr(d, "position_id", 0) or 0) in own]
 
     def find_bot_position(self, order_id: int | str | None = None, comment: str | None = None) -> Any | None:
         """Find a bot position by originating order identity or unique comment."""
@@ -1354,9 +1384,11 @@ class MT5Connector:
             int(getattr(mt5, "TRADE_RETCODE_INVALID_PRICE", 10015)),
             int(getattr(mt5, "TRADE_RETCODE_PRICE_CHANGED", 10020)),
             int(getattr(mt5, "TRADE_RETCODE_PRICE_OFF", 10021)),
-            int(getattr(mt5, "TRADE_RETCODE_TIMEOUT", 10012)),
-            int(getattr(mt5, "TRADE_RETCODE_CONNECTION", 10031)),
         }
+        if "position" in request_dict:
+            # Timeout / no connection: the first request may still have been executed. Repeating a close or a stop
+            # change of one ticket is harmless; repeating a new order would open a second one.
+            retriable_codes |= UNKNOWN_OUTCOME_RETCODES
 
         for attempt in range(1, max_attempts + 1):
             request_payload = self._serialize_log_value(request_dict)
@@ -1522,14 +1554,16 @@ class MT5Connector:
         try:
             result = self.safe_order_send(request)
         except RuntimeError as exc:
+            last_error = self._mt5_last_error()
+            unknown = last_error.get("code") in UNKNOWN_OUTCOME_ERRORS
             return self._stage_result(
                 "order_send_or_paper_accept",
                 False,
-                "order_send_runtime_failure",
+                AMBIGUOUS_SEND_REASON if unknown else "order_send_runtime_failure",
                 str(exc),
                 {
                     "request": request_payload,
-                    "last_error": self._mt5_last_error(),
+                    "last_error": last_error,
                     "environment": {
                         "connection": self._connection_snapshot(),
                         "symbol": self._symbol_snapshot(),
@@ -1564,7 +1598,7 @@ class MT5Connector:
         return self._stage_result(
             "order_send_or_paper_accept",
             False,
-            self._map_retcode_to_reason(retcode),
+            AMBIGUOUS_SEND_REASON if retcode in UNKNOWN_OUTCOME_RETCODES else self._map_retcode_to_reason(retcode),
             f"MT5 order_send rejected the request: {payload['comment'] or retcode}",
             payload,
         )
