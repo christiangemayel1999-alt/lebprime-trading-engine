@@ -190,10 +190,10 @@ def test_holiday_window_pulls_orders_before_an_early_close(tmp_path, clock):
     service, connectors, context, zone = _setup(tmp_path)
     connector = connectors.setdefault("XAUUSD", service._connector("XAUUSD"))
     service._register_limit(context, zone, _limit_event(zone), execute=True)
-    early = datetime(2026, 12, 24, 17, 35, tzinfo=UTC)                  # 12:35 New York
+    early = datetime(2026, 11, 26, 17, 35, tzinfo=UTC)                  # Thanksgiving Thursday, 12:35 New York
     service._apply_order_window_guards(early)
     assert connector.pending                                           # no window configured: as today
-    service.config["lebprime_v3_4_0"]["rollover_guard"]["holiday_windows"] = [{"start": "2026-12-24T12:30", "end": "2026-12-25T18:15"}]
+    service.config["lebprime_v3_4_0"]["rollover_guard"]["holiday_windows"] = [{"start": "2026-11-26T12:30", "end": "2026-11-26T18:15"}]
     service._apply_order_window_guards(early)
     assert connector.pending == []
 

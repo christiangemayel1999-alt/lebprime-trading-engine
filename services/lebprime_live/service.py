@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterable
 
 import pandas as pd
 
+from services.market_holidays import weekend_start
 from services.indicator_lab.lebprime_engine import LebPrimeEngine
 from services.indicator_lab.models import Candle, ZoneEvent, ZoneRecord
 from services.lebprime_live.repository import LebPrimeLiveRepository
@@ -1511,6 +1512,7 @@ class LebPrimeLiveService:
             except Exception as exc:
                 self._log("lebprime_reconcile_failed", {"symbol": logical_symbol, "error": str(exc)}, level="ERROR")
                 continue
+            deals = self._with_older_deals(connector, logical_symbol, entries, positions, deals, now)
             for entry in entries:
                 ticket = str(entry.get("mt5_order_ticket") or "")
                 comment = str(entry.get("comment") or "")
@@ -1612,6 +1614,32 @@ class LebPrimeLiveService:
                     entry["updated_at"] = now.isoformat()
                     self.repository.upsert_broker_entry(entry)
 
+    def _with_older_deals(self, connector: Any, logical_symbol: str, entries: list[dict[str, Any]], positions: list[Any], deals: list[Any], now: datetime) -> list[Any]:
+        """Add the deals of rows that are still FILLED here but are gone at the broker and older than the normal history.
+
+        Two USTEC buys closed by hand on 27 Nov 2026 (46184181, 46265146) kept showing as open: the close was not
+        recognised at the time, and after 30 days their deals had left the history that is read. Asked once an hour per
+        market, and only while such a row exists. The row is closed from the broker's own exit deal, never assumed."""
+        open_tickets = {str(self._item_value(item, "ticket", "") or "") for item in positions}
+        known = {str(self._item_value(item, "position_id", "") or "") for item in deals}
+        missing = [entry for entry in entries if entry.get("broker_status") == "FILLED" and entry.get("mt5_position_ticket")
+                   and str(entry["mt5_position_ticket"]) not in open_tickets | known]
+        filled = [at for at in (pd.to_datetime(entry.get("broker_filled_at"), utc=True, errors="coerce") for entry in missing) if not pd.isna(at)]
+        if not filled or not hasattr(connector, "get_bot_deal_history"):
+            return deals
+        tried: dict[str, datetime] = self.__dict__.setdefault("_older_deals_tried", {})
+        last = tried.get(logical_symbol)
+        if last is not None and (now - last).total_seconds() < 3600:
+            return deals
+        tried[logical_symbol] = now
+        wanted = {str(entry["mt5_position_ticket"]) for entry in missing}
+        try:
+            older = connector.get_bot_deal_history(lookback_days=(pd.Timestamp(now) - min(filled)).days + 3)
+        except Exception as exc:
+            self._log("lebprime_reconcile_failed", {"symbol": logical_symbol, "error": str(exc), "stage": "older_deals"}, level="WARNING")
+            return deals
+        return list(deals) + [item for item in older or [] if str(self._item_value(item, "position_id", "") or "") in wanted]
+
     def _history_order_for(self, entry: dict[str, Any], orders_history: list[Any], matches: Callable[[Any], bool], offset: int) -> Any | None:
         """The finished order of THIS row. A re-placed zone reuses its order comment, so an older cancelled order of
         the same zone matches by comment too and used to mark the new, live order CANCELLED."""
@@ -1650,6 +1678,9 @@ class LebPrimeLiveService:
     def _rollover_reason(self, now: datetime) -> str | None:
         """Daily rollover (16:30-18:15 New York) and weekend (Fri 16:30 to Sun 18:15 New York) windows.
 
+        When Friday is a US holiday or closes early the weekend starts before that last close
+        (``services.market_holidays``; ``rollover_guard.us_holidays: false`` turns this off).
+
         Spreads widen and prices gap there; resting limits fill on bad prices (11/11 exits 21:45-23:30 UTC lost in
         the 30 Nov - 4 Dec week). The daily window used to start at 16:45; on 9 Dec 2026 six index limits filled at
         16:40 New York (21:40 UTC) in the pre-close spike and stopped out within 10 s for -6.7R, so it now starts at
@@ -1664,8 +1695,17 @@ class LebPrimeLiveService:
         end = int(cfg.get("daily_end_ny_minute", 18 * 60 + 15))
         friday = int(cfg.get("friday_start_ny_minute", 16 * 60 + 30))
         weekday = ny.weekday()  # Mon 0 .. Sun 6
-        if weekday == 5 or (weekday == 4 and minute >= friday) or (weekday == 6 and minute < end):
+        if weekday == 5 or (weekday == 6 and minute < end):
             return "WEEKEND_GUARD"
+        if weekday < 5:
+            if not bool(cfg.get("us_holidays", True)):
+                day, start_minute = ny.date() + timedelta(days=4 - weekday), friday
+            else:
+                # 24 Dec 2026: gold closed Thursday 13:45 until Sunday, but the weekend rule waited for Friday 16:30, so
+                # trades and orders were carried over a three-day gap and closed at the Sunday reopen.
+                day, start_minute = weekend_start(ny, friday)
+            if (ny.date(), minute) >= (day, start_minute):
+                return "WEEKEND_GUARD"
         if start <= minute < end:
             return "ROLLOVER_GUARD"
         if self._holiday_window(ny, cfg) is not None:
@@ -1870,7 +1910,7 @@ class LebPrimeLiveService:
             self._log("lebprime_market_closed_backoff_cleared", {"symbol": logical_symbol})
 
     def _close_positions_before_weekend(self, now: datetime | None = None) -> int:
-        """Close the bot's open positions when the weekend window starts (Fri 16:30 New York).
+        """Close the bot's open positions when the weekend window starts (Fri 16:30 New York, earlier before a holiday).
 
         The pending-order guard never touched positions, so a fill shortly before the weekend stayed open over the
         weekend gap with only its broker SL (XAUUSD 48193960, filled Fri 11 Dec 21:28 UTC). The risk config's
