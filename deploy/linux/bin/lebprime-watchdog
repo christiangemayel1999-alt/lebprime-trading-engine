@@ -6,7 +6,8 @@ Checks, and what it does about them:
   * gateway not answering x3      -> restart the MT5 terminal (the gateway restarts with it)
   * broker disconnected > 5 min   -> restart the MT5 terminal
   * wrong account in the terminal -> critical alert, no restart (a human must look)
-  * quotes frozen while the market is open -> alert, restart the terminal (at most every 30 min)
+  * quotes frozen while the market is open -> alert, restart the terminal once; if the same last quote is still there
+    after that restart the market itself is shut, so only the alert repeats (US holidays count as closed)
   * bot heartbeat stale > 5 min   -> restart the bot
   * ambiguous order executions    -> critical alert (reconcile before resuming)
   * disk < 10% free, reboot pending -> alert
@@ -88,20 +89,33 @@ def systemctl(*args: str) -> str:
     return (result.stdout or "").strip()
 
 
-def restart(state: dict[str, Any], unit: str, reason: str, min_interval: int = 600) -> None:
+def restart(state: dict[str, Any], unit: str, reason: str, min_interval: int = 600) -> bool:
     restarts = state.setdefault("restarts", {})
     now = time.time()
     if now - float(restarts.get(unit, 0)) < min_interval:
         log("restart_skipped_recently_done", unit=unit, reason=reason)
-        return
+        return False
     restarts[unit] = now
     log("restart", unit=unit, reason=reason)
     subprocess.run(["systemctl", "restart", unit], check=False)
     alert(state, f"restart:{unit}", f"restarted {unit}: {reason}")
+    return True
+
+
+def holiday_closed(now: datetime) -> bool:
+    try:
+        from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+        from services.market_holidays import holiday_break  # noqa: PLC0415
+    except ImportError:
+        return False
+    return holiday_break(now.astimezone(ZoneInfo("America/New_York")))
 
 
 def market_open(now: datetime) -> bool:
-    """XAUUSD hours (UTC, approximate): Sunday 23:00 to Friday 22:00, daily break 22:00-23:00."""
+    """XAUUSD hours (UTC, approximate): Sunday 23:00 to Friday 22:00, daily break 22:00-23:00, US holidays closed."""
+    if holiday_closed(now):
+        return False
     weekday, hour = now.weekday(), now.hour  # Monday = 0
     if weekday == 5:
         return False
@@ -184,8 +198,14 @@ def check_gateway(state: dict[str, Any], now: datetime) -> None:
             continue
         frozen_for = time.time() - max(float(last.get("changed_at", time.time())), market_opened_at(now).timestamp())
         if market_open(now) and frozen_for > STALE_QUOTE_SECONDS:
+            restarted_for = gw.setdefault("frozen_restart", {})
+            if restarted_for.get(symbol) == tick.get("time_msc"):
+                # 25 Dec 2026: gold was shut for Christmas and the terminal was restarted every 30 minutes, 8 times.
+                alert(state, f"stale:{symbol}", f"{symbol} quote unchanged for {int(frozen_for)}s and a terminal restart did not help: the market is probably closed. Please check if you expect it to be open")
+                continue
             alert(state, f"stale:{symbol}", f"{symbol} quote unchanged for {int(frozen_for)}s while the market is open")
-            restart(state, "lebprime-mt5-terminal.service", f"{symbol} quotes frozen", min_interval=1800)
+            if restart(state, "lebprime-mt5-terminal.service", f"{symbol} quotes frozen", min_interval=1800):
+                restarted_for[symbol] = tick.get("time_msc")
 
 
 def check_bot_heartbeat(state: dict[str, Any]) -> None:
