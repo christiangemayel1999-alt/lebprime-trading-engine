@@ -131,6 +131,11 @@ def check_services(state: dict[str, Any]) -> None:
         enabled = systemctl("is-enabled", unit)
         if enabled == "enabled" and status not in {"active", "activating", "reloading"}:
             alert(state, f"service:{unit}", f"{unit} is {status}")
+            if unit == "lebprime-bot.service" and status == "failed":
+                # systemd stops trying after 8 starts in 15 minutes (25 Dec: full disk, bot down for hours while a
+                # position was open). Try again every 10 minutes; the alert stays.
+                systemctl("reset-failed", unit)
+                restart(state, unit, "service had failed and systemd gave up")
 
 
 def check_gateway(state: dict[str, Any], now: datetime) -> None:

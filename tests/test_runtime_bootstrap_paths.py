@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 from trading_bot.config.loader import UnifiedConfigLoader
@@ -16,6 +17,9 @@ def test_resolve_python_executable_prefers_repo_local_venv(tmp_path: Path, monke
     explicit_python.write_text("", encoding="utf-8")
 
     monkeypatch.setenv("PYTHON_PATH", str(explicit_python))
+    # The result must not depend on the tests themselves running inside a virtual environment.
+    monkeypatch.setattr("sys.prefix", sys.base_prefix)
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
     chosen, reason = resolve_python_executable(project_root)
 
     assert Path(chosen) == dotvenv_python

@@ -155,10 +155,15 @@ def save_json_atomic(path: str | Path, payload: Any, retries: int = 5, retry_del
         dir=str(file_path.parent),
         suffix=".tmp",
     ) as handle:
-        json.dump(payload, handle, indent=4, sort_keys=False)
-        handle.flush()
-        os.fsync(handle.fileno())
         temp_name = handle.name
+        try:
+            json.dump(payload, handle, indent=4, sort_keys=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            # Full disk: every failed save used to leave its temporary file behind.
+            Path(temp_name).unlink(missing_ok=True)
+            raise
 
     last_error: OSError | None = None
     try:

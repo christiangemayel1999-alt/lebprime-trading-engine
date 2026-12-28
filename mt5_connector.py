@@ -104,6 +104,20 @@ def _range_to_estimated_bar_count(
     return max(int(min_rows), estimated + buffer)
 
 
+TICK_PROBLEM_LOG_SECONDS = 60.0
+
+
+# The outcome of the order is unknown: it may be at the broker. TRADE_RETCODE_TIMEOUT / _CONNECTION, and last_error codes
+# of a lost reply (gateway unavailable / timeout / ambiguous; native IPC send, receive, no connection, timeout).
+UNKNOWN_OUTCOME_RETCODES = {10012, 10031}
+UNKNOWN_OUTCOME_ERRORS = {-20001, -20002, -20003, -10001, -10002, -10004, -10005}
+AMBIGUOUS_SEND_REASON = "order_send_outcome_unknown"
+
+
+class BrokerReadError(RuntimeError):
+    """The broker book could not be read (lost connection, timeout). It does not mean the book is empty."""
+
+
 class MT5Connector:
     """Handle MT5 initialization, diagnostics, data retrieval, and trade operations."""
 
@@ -1088,17 +1102,64 @@ class MT5Connector:
             "time": tick_timestamp,
         }
 
+    def _max_quote_age_seconds(self) -> float:
+        """Oldest quote that still counts as live: ``mt5.max_quote_age_seconds`` (default 300).
+
+        ``max_tick_age_seconds`` (5) never did its job: the age compared UTC with a broker-time stamp 2-3 h ahead, so
+        a quote frozen for up to 2-3 h passed. A real 5 s limit would block every quiet symbol; five minutes catches a
+        closed market or a frozen feed. A larger ``max_tick_age_seconds`` still wins."""
+        configured = max(0.0, float(self.mt5_config.get("max_tick_age_seconds", 5)))
+        return max(configured, float(self.mt5_config.get("max_quote_age_seconds", 300) or 0.0))
+
+    def _tick_age_seconds(self, tick: Any) -> float | None:
+        """Age of a tick in real seconds. MT5 stamps ticks with broker-server time, so the server offset is removed."""
+        raw = getattr(tick, "time_msc", None)
+        if raw:
+            stamp = float(raw) / 1000.0
+        elif getattr(tick, "time", None):
+            stamp = float(tick.time)
+        else:
+            return None
+        offset = self._rule_server_offset_seconds()
+        if offset is None:
+            offset = self.server_time_offset_seconds
+        return max(0.0, utc_now().timestamp() + float(offset or 0) - stamp)
+
+    def _log_tick_problem(self, payload: dict[str, Any]) -> None:
+        """At most one WARNING a minute per reason (a closed market wrote 518,239 of these lines in two days)."""
+        logged = self.__dict__.setdefault("_tick_problem_logged", {})
+        reason, now = str(payload.get("execution_blocked_reason")), time.monotonic()
+        if reason in logged and now - logged[reason] < TICK_PROBLEM_LOG_SECONDS:
+            return
+        logged[reason] = now
+        self.logger.structured("mt5_tick_fetch", payload, level="WARNING")
+
+    def get_latest_tick(self) -> Any | None:
+        """One attempt, no waiting: the live tick, or None when there is none (closed market, frozen feed, error).
+
+        For the 1.5 s stop loop and the per-scan checks, which simply run again a moment later."""
+        try:
+            tick = self._call_mt5("symbol_info_tick", mt5.symbol_info_tick, self.symbol)
+        except RuntimeError:
+            return None
+        if tick is None or float(getattr(tick, "bid", 0.0) or 0.0) <= 0 or float(getattr(tick, "ask", 0.0) or 0.0) <= 0:
+            return None
+        age = self._tick_age_seconds(tick)
+        if age is not None and age > self._max_quote_age_seconds():
+            return None
+        self._update_server_time_offset(getattr(tick, "time", None))
+        return tick
+
     def get_tick_with_retry(self) -> tuple[Any | None, str | None]:
         """Fetch a valid trade tick with retries and explicit failure reasons."""
         retries = max(1, int(self.mt5_config.get("tick_retries", 5)))
         retry_delay = max(0.0, float(self.mt5_config.get("tick_retry_delay_seconds", 0.4)))
-        max_tick_age_seconds = max(0.0, float(self.mt5_config.get("max_tick_age_seconds", 5)))
+        max_tick_age_seconds = self._max_quote_age_seconds()
 
         for attempt in range(1, retries + 1):
             tick = self._call_mt5("symbol_info_tick", mt5.symbol_info_tick, self.symbol)
             if tick is None:
-                self.logger.structured(
-                    "mt5_tick_fetch",
+                self._log_tick_problem(
                     {
                         "symbol": self.symbol,
                         "attempt": attempt,
@@ -1106,21 +1167,14 @@ class MT5Connector:
                         "execution_blocked_reason": "no_tick_data",
                         "last_error": self._mt5_last_error(),
                     },
-                    level="WARNING",
                 )
             else:
                 bid = float(getattr(tick, "bid", 0.0) or 0.0)
                 ask = float(getattr(tick, "ask", 0.0) or 0.0)
-                tick_time = getattr(tick, "time_msc", None)
-                tick_age_seconds: float | None = None
-                if tick_time:
-                    tick_age_seconds = max(0.0, (utc_now().timestamp() * 1000.0 - float(tick_time)) / 1000.0)
-                elif getattr(tick, "time", None):
-                    tick_age_seconds = max(0.0, utc_now().timestamp() - float(tick.time))
+                tick_age_seconds = self._tick_age_seconds(tick)
 
                 if bid <= 0 or ask <= 0:
-                    self.logger.structured(
-                        "mt5_tick_fetch",
+                    self._log_tick_problem(
                         {
                             "symbol": self.symbol,
                             "attempt": attempt,
@@ -1128,11 +1182,9 @@ class MT5Connector:
                             "execution_blocked_reason": "invalid_tick",
                             "tick": self._tick_snapshot(tick),
                         },
-                        level="WARNING",
                     )
                 elif tick_age_seconds is not None and tick_age_seconds > max_tick_age_seconds:
-                    self.logger.structured(
-                        "mt5_tick_fetch",
+                    self._log_tick_problem(
                         {
                             "symbol": self.symbol,
                             "attempt": attempt,
@@ -1141,8 +1193,12 @@ class MT5Connector:
                             "tick_age_seconds": round(tick_age_seconds, 3),
                             "tick": self._tick_snapshot(tick),
                         },
-                        level="WARNING",
                     )
+                    if tick_age_seconds > max_tick_age_seconds + retries * retry_delay:
+                        # Minutes or hours old: the market is closed or the feed is frozen, and another two seconds
+                        # of retries cannot help. Waiting them out for every symbol between every context made one
+                        # scan take ~300 s with the market closed, and the watchdog restarted the bot in a loop.
+                        break
                 else:
                     self._update_server_time_offset(getattr(tick, "time", None))
                     if self.execution_verbosity == "detailed":
@@ -1226,14 +1282,28 @@ class MT5Connector:
         headroom covers any server offset and cannot include anything that has not happened yet."""
         return utc_now() + pd.Timedelta(days=1).to_pytimedelta()
 
+    def _read_book(self, label: str, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Read positions / orders / history. MT5 answers an empty tuple for "none" and None for an error.
+
+        None used to be read as "nothing there", so one lost gateway reply made the bot believe every position was
+        closed: caps saw no exposure, the loss limit lifted, protective stops were dropped and live orders were
+        marked CANCELLED. An error is now raised, and each caller keeps what it knew until the next read."""
+        items = self._call_mt5(label, func, *args, **kwargs)
+        if items is None:
+            error = self._mt5_last_error()
+            if int(error.get("code") or 0) not in (0, 1):   # 1 = RES_S_OK: a real "nothing there"
+                raise BrokerReadError(f"{label} failed: {error.get('code')} {error.get('message')}")
+            return []
+        return items
+
     def get_bot_positions(self) -> list[Any]:
         """Return current bot-managed positions for the configured symbol."""
-        positions = self._call_mt5("positions_get", mt5.positions_get, symbol=self.symbol) or []
+        positions = self._read_book("positions_get", mt5.positions_get, symbol=self.symbol)
         return [p for p in positions if int(getattr(p, "magic", 0)) == int(self.config["mt5"]["magic_number"])]
 
     def get_all_bot_positions(self) -> list[Any]:
         """Return bot-managed positions on every symbol (LebPrime trades several symbols)."""
-        positions = self._call_mt5("positions_get_all", mt5.positions_get) or []
+        positions = self._read_book("positions_get_all", mt5.positions_get)
         return [p for p in positions if int(getattr(p, "magic", 0)) == int(self.config["mt5"]["magic_number"])]
 
     def get_position_by_ticket(self, ticket: int | str) -> Any | None:
@@ -1246,20 +1316,25 @@ class MT5Connector:
 
     def get_pending_orders(self) -> list[Any]:
         """Return current bot-managed pending orders for the configured symbol."""
-        orders = self._call_mt5("orders_get", mt5.orders_get, symbol=self.symbol) or []
+        orders = self._read_book("orders_get", mt5.orders_get, symbol=self.symbol)
         return [o for o in orders if int(getattr(o, "magic", 0)) == int(self.config["mt5"]["magic_number"])]
 
     def get_bot_order_history(self, lookback_days: int = 30) -> list[Any]:
         """Return recent bot-managed order history for restart reconciliation."""
         start_time = utc_now() - pd.Timedelta(days=max(1, int(lookback_days))).to_pytimedelta()
-        orders = self._call_mt5("history_orders_get", mt5.history_orders_get, start_time, self._history_end()) or []
+        orders = self._read_book("history_orders_get", mt5.history_orders_get, start_time, self._history_end())
         return [o for o in orders if int(getattr(o, "magic", 0)) == int(self.config["mt5"]["magic_number"])]
 
     def get_bot_deal_history(self, lookback_days: int = 30) -> list[Any]:
-        """Return recent bot-managed deal history for fill reconciliation."""
+        """Return recent deals of the bot's positions, for fill reconciliation and the loss limits.
+
+        A position closed by hand in MT5 gets an exit deal with magic 0. Filtering on the magic number alone hid
+        that close: the trade stayed FILLED in the bot and its loss never counted toward the loss limits."""
         start_time = utc_now() - pd.Timedelta(days=max(1, int(lookback_days))).to_pytimedelta()
-        deals = self._call_mt5("history_deals_get", mt5.history_deals_get, start_time, self._history_end()) or []
-        return [d for d in deals if int(getattr(d, "magic", 0)) == int(self.config["mt5"]["magic_number"])]
+        deals = self._read_book("history_deals_get", mt5.history_deals_get, start_time, self._history_end())
+        magic = int(self.config["mt5"]["magic_number"])
+        own = {int(getattr(d, "position_id", 0) or 0) for d in deals if int(getattr(d, "magic", 0)) == magic} - {0}
+        return [d for d in deals if int(getattr(d, "magic", 0)) == magic or int(getattr(d, "position_id", 0) or 0) in own]
 
     def find_bot_position(self, order_id: int | str | None = None, comment: str | None = None) -> Any | None:
         """Find a bot position by originating order identity or unique comment."""
@@ -1309,9 +1384,11 @@ class MT5Connector:
             int(getattr(mt5, "TRADE_RETCODE_INVALID_PRICE", 10015)),
             int(getattr(mt5, "TRADE_RETCODE_PRICE_CHANGED", 10020)),
             int(getattr(mt5, "TRADE_RETCODE_PRICE_OFF", 10021)),
-            int(getattr(mt5, "TRADE_RETCODE_TIMEOUT", 10012)),
-            int(getattr(mt5, "TRADE_RETCODE_CONNECTION", 10031)),
         }
+        if "position" in request_dict:
+            # Timeout / no connection: the first request may still have been executed. Repeating a close or a stop
+            # change of one ticket is harmless; repeating a new order would open a second one.
+            retriable_codes |= UNKNOWN_OUTCOME_RETCODES
 
         for attempt in range(1, max_attempts + 1):
             request_payload = self._serialize_log_value(request_dict)
@@ -1477,14 +1554,16 @@ class MT5Connector:
         try:
             result = self.safe_order_send(request)
         except RuntimeError as exc:
+            last_error = self._mt5_last_error()
+            unknown = last_error.get("code") in UNKNOWN_OUTCOME_ERRORS
             return self._stage_result(
                 "order_send_or_paper_accept",
                 False,
-                "order_send_runtime_failure",
+                AMBIGUOUS_SEND_REASON if unknown else "order_send_runtime_failure",
                 str(exc),
                 {
                     "request": request_payload,
-                    "last_error": self._mt5_last_error(),
+                    "last_error": last_error,
                     "environment": {
                         "connection": self._connection_snapshot(),
                         "symbol": self._symbol_snapshot(),
@@ -1519,7 +1598,7 @@ class MT5Connector:
         return self._stage_result(
             "order_send_or_paper_accept",
             False,
-            self._map_retcode_to_reason(retcode),
+            AMBIGUOUS_SEND_REASON if retcode in UNKNOWN_OUTCOME_RETCODES else self._map_retcode_to_reason(retcode),
             f"MT5 order_send rejected the request: {payload['comment'] or retcode}",
             payload,
         )

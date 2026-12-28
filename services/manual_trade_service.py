@@ -281,7 +281,7 @@ class ManualTradeService:
         try:
             config = self.config_manager.load_runtime()
             connector = self._connector(config)
-            position = self._require_position(connector, ticket)
+            connector, position = self._require_position(connector, ticket)
             self._validate_position_targets(connector, position, sl, tp)
             response = self._execution_service(connector).modify_position(
                 str(ticket),
@@ -311,7 +311,7 @@ class ManualTradeService:
         try:
             config = self.config_manager.load_runtime()
             connector = self._connector(config)
-            position = self._require_position(connector, ticket)
+            connector, position = self._require_position(connector, ticket)
             break_even_sl = normalize_price(float(getattr(position, "price_open", 0.0)), int(connector.get_symbol_spec()["digits"]))
             tp = float(getattr(position, "tp", 0.0) or 0.0)
             self._validate_position_targets(connector, position, break_even_sl, tp if tp > 0 else None)
@@ -344,15 +344,19 @@ class ManualTradeService:
             config = self.config_manager.load_runtime()
             connector = self._connector(config)
             self._ensure_connection(connector)
-            positions = list(connector.get_bot_positions())
+            # Every symbol: "close all" used to close the XAUUSD positions only and report success.
+            positions = list(connector.get_all_bot_positions())
             results: list[dict[str, Any]] = []
-            execution_service = self._execution_service(connector)
             for position in positions:
                 ticket = int(getattr(position, "ticket", 0))
-                response = execution_service.close_position(
-                    str(ticket),
-                    self._compose_comment(self._manual_comment_tag(config, source), "CLOSEALL"),
-                )
+                try:
+                    own = self._connector_for_symbol(connector, str(getattr(position, "symbol", "") or connector.symbol))
+                    response = self._execution_service(own).close_position(
+                        str(ticket),
+                        self._compose_comment(self._manual_comment_tag(config, source), "CLOSEALL"),
+                    )
+                except Exception as exc:   # one refused close must not keep the others open
+                    response = {"ok": False, "result": str(exc)}
                 success = bool(response.get("ok"))
                 results.append(
                     {
@@ -383,7 +387,7 @@ class ManualTradeService:
         try:
             config = self.config_manager.load_runtime()
             connector = self._connector(config)
-            position = self._require_position(connector, ticket)
+            connector, position = self._require_position(connector, ticket)
             normalized_volume = float(getattr(position, "volume", 0.0)) if volume is None else connector.normalize_volume(float(volume))
             if normalized_volume <= 0:
                 raise RuntimeError("Close volume must be greater than 0")
@@ -571,15 +575,25 @@ class ManualTradeService:
         side = "LONG" if is_buy else "SHORT"
         self._validate_entry_targets(side, current_price, sl, tp)
 
-    def _require_position(self, connector: MT5Connector, ticket: int) -> Any:
-        """Load a position or raise a useful error."""
+    def _connector_for_symbol(self, connector: MT5Connector, symbol: str) -> MT5Connector:
+        """``connector`` itself, or one bound to ``symbol``: price, digits and filling mode must be that symbol's."""
+        if str(symbol).upper() == str(connector.symbol).upper():
+            return connector
+        config = {**connector.config, "mt5": {**connector.config["mt5"], "symbol": str(symbol)}}
+        other = self._connector(config)
+        if not other.ensure_symbol_selected(str(symbol)):
+            raise RuntimeError(f"Symbol {symbol} is not available in MT5")
+        return other
+
+    def _require_position(self, connector: MT5Connector, ticket: int) -> tuple[MT5Connector, Any]:
+        """The position and a connector for its symbol, or a useful error.
+
+        The bot trades six symbols; manual actions used to refuse every position that was not on XAUUSD."""
         self._ensure_connection(connector)
         position = connector.get_position_by_ticket(ticket)
         if position is None:
             raise RuntimeError(f"Position {ticket} was not found")
-        if str(getattr(position, "symbol", "")).upper() != str(connector.symbol).upper():
-            raise RuntimeError(f"Position {ticket} is not on the configured symbol {connector.symbol}")
-        return position
+        return self._connector_for_symbol(connector, str(getattr(position, "symbol", "") or connector.symbol)), position
 
     def _format_position(self, position: Any) -> dict[str, Any]:
         """Serialize an MT5 position into a dashboard-friendly payload."""
