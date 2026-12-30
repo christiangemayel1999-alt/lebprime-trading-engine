@@ -72,6 +72,13 @@ tail -n 100 /var/log/lebprime/errors.log
 systemd gives up after 8 failed starts in 15 minutes. Fix the cause, then
 `sudo systemctl reset-failed lebprime-bot && sudo systemctl start lebprime-bot`.
 
+### "Candles refused" on the dashboard
+MT5 sends other prices for the last candle the bot holds, so that chart takes no new candles: no new zones, and the
+bot does not trail its trades there (their broker stops stay). After 3 identical refusals the bot reads that chart's
+history again by itself (`lebprime_history_reloaded` in the log) and waits 1, 5, 15, 30, then 60 minutes between
+attempts. `lebprime_history_reload_refused` says why it did not: `HISTORY_DIFFERS` means most candles disagree (wrong
+broker clock or another price history). Check the clock offset and the candles in MT5 before restarting the bot.
+
 ### Dashboard won't start
 `journalctl -u lebprime-dashboard -n 50`. "lebprime-preflight: DASHBOARD_PASSWORD must be at least 16
 characters" means the credentials in `/etc/lebprime/lebprime.env` are missing or weak, which is intended.

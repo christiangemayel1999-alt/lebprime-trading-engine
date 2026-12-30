@@ -701,7 +701,7 @@
         const live = state.lebprimeLive?.status || state.lebprimeLive || {};
         const summary = state.lebprimeTrades?.summary || {};
         const contexts = asArray(live.contexts);
-        document.getElementById("section-overview").innerHTML = `
+        document.getElementById("section-overview").innerHTML = refusedCandlesAlert(contexts) + `
             <div class="section-grid mb-4">
                 ${metric("Execution", control.execution_paused ? "Paused" : "Not paused", !control.execution_paused)}
                 ${metric("Pending LIMITs", live.pending_orders ?? "—")}
@@ -908,6 +908,12 @@
             state.strategiesUi.draft = localDraft;
             updateLebprimeDraftState();
         }
+    }
+
+    function refusedCandlesAlert(contexts) {
+        const refused = contexts.filter((row) => String(row.last_error || "").startsWith("Candles refused"));
+        if (!refused.length) return "";
+        return `<div class="alert alert-danger" role="alert" id="refused-candles-alert"><strong>The bot is not taking new candles.</strong> No new zones, and trailing stops stand still, on:<ul class="mb-0">${refused.map((row) => `<li>${esc(row.logical_symbol)} ${esc(row.timeframe)}: ${esc(row.last_error)}</li>`).join("")}</ul></div>`;
     }
 
     function updateLebprimeStrategyStatus() {

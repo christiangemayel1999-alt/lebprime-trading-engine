@@ -142,6 +142,15 @@ class LiveContext:
     historical_active_trades: int = 0
     realtime_activations: int = 0
     last_execution_error: str | None = None
+    # Candles MT5 sends and the engine refuses (see _refuse_frame / _reload_refused_context).
+    refusals: int = 0                                   # scans in a row with the same refusal
+    refusal_reason: str | None = None
+    refused_candle: tuple[float, ...] | None = None     # MT5's prices for the disputed candle
+    refused_since: datetime | None = None
+    reload_attempts: int = 0
+    reload_after: datetime | None = None                # no reload before this time
+    last_reload: datetime | None = None
+    reload_problem: str | None = None
 
     @property
     def key(self) -> str:
@@ -172,6 +181,18 @@ RISK_CAP_CHECK_SECONDS = 15
 EVENT_MAX_ATTEMPTS = 20   # scans one failing engine event is retried before it is skipped (~5 minutes)
 WINDOW_RESTORE_PREFIX = "WINDOW_RESTORE_REQUESTED:"
 WINDOW_RESTORE_RETRY_SECONDS = 60
+# The last candle the engine holds has other prices in MT5 (30 Dec 2026: the bot started while MT5 still held an
+# unfinished silver candle after a server crash; every later silver candle was refused for 3 h). After this many
+# identical refusals in a row the history of that one context is read again.
+MISALIGNED = "MISALIGNED_TIMESTAMPS"
+CANDLES_REFUSED = "Candles refused"
+REFUSALS_BEFORE_RELOAD = 3
+RELOAD_WAIT_MINUTES = (1, 5, 15, 30, 60)   # wait after the 1st, 2nd, ... reload; the last value repeats
+RELOAD_ATTEMPTS_RESET = timedelta(hours=2)  # accepted candles for this long after a reload: the next fault starts afresh
+RELOAD_COMPARE_BARS = 200
+RELOAD_MIN_COMPARED = 20
+RELOAD_MIN_MATCH = 0.9     # a shifted clock or another price history disagrees on nearly every candle
+CANDLE_ALERT_AFTER = timedelta(minutes=2)
 
 
 class LebPrimeLiveService:
@@ -446,6 +467,11 @@ class LebPrimeLiveService:
                     self.last_scan_bars += len(frame)
                     return frame
             self._log("lebprime_incremental_fetch_gap", {"context": context.key, "bars": incremental, "last_closed_candle": context.last_closed_candle}, level="WARNING")
+        return self._fetch_full_frame(context, now_utc)
+
+    def _fetch_full_frame(self, context: LiveContext, now_utc: datetime) -> pd.DataFrame:
+        connector = self._connector(context.logical_symbol)
+        full = self._full_fetch_bars(context)
         if context.timeframe == "M45":
             source = connector.fetch_rates("M15", full * 3 + 6, min_rows=3)
             self.last_scan_bars += len(source)
@@ -491,12 +517,10 @@ class LebPrimeLiveService:
             finally:
                 context.last_scan_time = now.isoformat()
                 context.heartbeat = now.isoformat()
-                try:
-                    self._persist_context(context, now)
-                except Exception as exc:   # full disk: a status row must not end the scan and leave open trades unmanaged
-                    self._log("lebprime_context_persist_failed", {"context": context.key, "error": str(exc)}, level="ERROR")
+                self._persist_context_safely(context, now)
             self._run_stop_manager_safely()
             self._report_progress()
+        self._reload_refused_context(now)
         self._refresh_spread_status(now)
         if self.live_requested:
             stages = [self._reconcile_broker_execution, self._manage_orphaned_broker_entries, self._enforce_risk_cap,
@@ -526,12 +550,13 @@ class LebPrimeLiveService:
         context = self.contexts[context_key]
         if frame is None or frame.empty:
             return
-        source = frame.copy()
-        time_column = "time" if "time" in source.columns else "timestamp"
-        source["time"] = pd.to_datetime(source[time_column], utc=True)
-        source = source.sort_values("time").drop_duplicates("time", keep="last")
+        source = self._sorted_frame(frame)
         if not self._frame_is_aligned(context, source):
             return
+        self._accept_frame(context)
+        self._replay_candles(context, source, execute_new=execute_new, execution_block_reason=execution_block_reason)
+
+    def _replay_candles(self, context: LiveContext, source: pd.DataFrame, *, execute_new: bool, execution_block_reason: str | None) -> None:
         if context.last_closed_candle:
             source = source[source["time"] > pd.Timestamp(context.last_closed_candle)]
         initial_bootstrap = not context.bootstrapped
@@ -557,6 +582,13 @@ class LebPrimeLiveService:
             self._consume_events(context, execute=execute_new, execution_block_reason=execution_block_reason)   # retry
         context.bootstrapped = True
 
+    @staticmethod
+    def _sorted_frame(frame: pd.DataFrame) -> pd.DataFrame:
+        source = frame.copy()
+        time_column = "time" if "time" in source.columns else "timestamp"
+        source["time"] = pd.to_datetime(source[time_column], utc=True)
+        return source.sort_values("time").drop_duplicates("time", keep="last")
+
     def _frame_is_aligned(self, context: LiveContext, source: pd.DataFrame) -> bool:
         """Refuse a candle frame whose timestamps do not line up with what the engine already processed.
 
@@ -570,21 +602,139 @@ class LebPrimeLiveService:
         duration = pd.Timedelta(minutes=self._timeframe_minutes(context.timeframe))
         newest = source["time"].iloc[-1]
         if newest + duration > now + pd.Timedelta(seconds=5):
-            self._log("lebprime_frame_rejected", {"context": context.key, "reason": "UNCLOSED_OR_FUTURE_CANDLE", "last_candle": newest.isoformat()}, level="ERROR")
+            self._refuse_frame(context, "UNCLOSED_OR_FUTURE_CANDLE", {"last_candle": newest.isoformat()})
             return False
         if context.bootstrapped and context.last_closed_candle:
             last = pd.Timestamp(context.last_closed_candle)
             if last > now:
-                self._log("lebprime_frame_rejected", {"context": context.key, "reason": "ENGINE_CLOCK_AHEAD", "last_closed_candle": last.isoformat()}, level="ERROR")
+                self._refuse_frame(context, "ENGINE_CLOCK_AHEAD", {"last_closed_candle": last.isoformat()})
                 return False
             same = source[source["time"] == last]
             bars = context.engine._bars
             if not same.empty and bars and pd.Timestamp(bars[-1].timestamp) == last:
                 row, held = same.iloc[-1], bars[-1]
-                if any(abs(float(row[key]) - float(getattr(held, key))) > 1e-9 for key in ("open", "high", "low", "close") if key in row):
-                    self._log("lebprime_frame_rejected", {"context": context.key, "reason": "MISALIGNED_TIMESTAMPS", "last_closed_candle": last.isoformat()}, level="ERROR")
+                if not self._same_prices(row, held):
+                    self._refuse_frame(
+                        context, MISALIGNED,
+                        {"last_closed_candle": last.isoformat(), "held": self._prices(held), "mt5": self._prices(row)},
+                        candle=self._prices(row),
+                    )
                     return False
         return True
+
+    @staticmethod
+    def _prices(bar: Any) -> tuple[float, ...]:
+        """open, high, low, close of a candle or a frame row."""
+        value = bar.get if hasattr(bar, "get") else lambda key: getattr(bar, key)
+        return tuple(float(value(key)) for key in ("open", "high", "low", "close"))
+
+    def _same_prices(self, row: Any, held: Any) -> bool:
+        return all(abs(a - b) <= 1e-9 for a, b in zip(self._prices(row), self._prices(held)))
+
+    # ------------------------------------------------------------------ refused candles
+    def _refuse_frame(self, context: LiveContext, reason: str, details: dict[str, Any], *, candle: tuple[float, ...] | None = None) -> None:
+        if context.refusal_reason == reason and context.refused_candle == candle:
+            context.refusals += 1
+        else:   # another reason, or MT5 is still changing the disputed candle: count again
+            context.refusals, context.refusal_reason, context.refused_candle = 1, reason, candle
+        context.refused_since = context.refused_since or _utc_now()
+        self._log("lebprime_frame_rejected", {"context": context.key, "reason": reason, "in_a_row": context.refusals, **details}, level="ERROR")
+
+    def _accept_frame(self, context: LiveContext) -> None:
+        if context.refused_since is not None:
+            self._log("lebprime_candles_accepted_again", {"context": context.key, "refused_since": context.refused_since.isoformat(), "reloads": context.reload_attempts})
+        context.refusals, context.refusal_reason, context.refused_candle, context.refused_since, context.reload_problem = 0, None, None, None, None
+        if context.last_reload is not None and _utc_now() - context.last_reload >= RELOAD_ATTEMPTS_RESET:
+            context.reload_attempts, context.reload_after, context.last_reload = 0, None, None
+
+    def _candle_alert(self, context: LiveContext, now: datetime) -> str | None:
+        """What the website shows while a context takes no candles (its zones and trails stand still)."""
+        if context.refused_since is None or now - context.refused_since < CANDLE_ALERT_AFTER:
+            return None
+        text = f"{CANDLES_REFUSED} since {context.refused_since:%d %b %H:%M} UTC: {context.refusal_reason}"
+        if context.reload_attempts:
+            text += f"; {context.reload_attempts} reload(s) did not fix it"
+        return f"{text} ({context.reload_problem})" if context.reload_problem else text
+
+    def _reload_refused_context(self, now: datetime) -> None:
+        """Read the history of ONE refused context again (at most one per scan, so the other markets keep their turn)."""
+        due = [
+            context for context in self.contexts.values()
+            if context.refusal_reason == MISALIGNED and context.refusals >= REFUSALS_BEFORE_RELOAD
+            and (context.reload_after is None or now >= context.reload_after)
+        ]
+        if not due:
+            return
+        context = min(due, key=lambda item: item.reload_attempts)   # one that keeps failing must not hold up the others
+        context.reload_attempts += 1
+        wait = RELOAD_WAIT_MINUTES[min(context.reload_attempts, len(RELOAD_WAIT_MINUTES)) - 1]
+        context.reload_after, context.last_reload = now + timedelta(minutes=wait), now
+        details = {"context": context.key, "attempt": context.reload_attempts, "last_closed_candle": context.last_closed_candle}
+        held = context.engine._bars[-RELOAD_COMPARE_BARS - 1:]
+        try:
+            source = self._sorted_frame(self._fetch_full_frame(context, now))
+            problem, compared = self._reload_problem(context, source)
+            if problem is None:
+                self._rebuild_engine(context, source)
+        except Exception as exc:
+            problem, compared = f"RELOAD_FAILED: {exc}", {}
+        context.reload_problem = problem
+        if problem is not None:
+            self._log("lebprime_history_reload_refused", {**details, **compared, "reason": problem, "next_attempt_after": context.reload_after.isoformat()}, level="ERROR")
+        else:
+            fresh = {row["time"]: row for _, row in source.tail(len(held) * 2 + 10).iterrows()}
+            changed = [bar.timestamp for bar in held if (row := fresh.get(pd.Timestamp(bar.timestamp))) is not None and not self._same_prices(row, bar)]
+            self._log("lebprime_history_reloaded", {**details, **compared, "changed_candles": changed[-10:], "newest_candle": context.last_closed_candle,
+                                                     "refused_since": context.refused_since and context.refused_since.isoformat()}, level="WARNING")
+            self._accept_frame(context)
+        self._persist_context_safely(context, now)
+        self._report_progress()
+
+    def _reload_problem(self, context: LiveContext, source: pd.DataFrame) -> tuple[str | None, dict[str, Any]]:
+        """Why the fresh history must not replace the engine's, or None. A few corrected candles are fine; a history that
+        disagrees broadly is a wrong clock or a data fault, which stays refused and visible."""
+        connector = self._connector(context.logical_symbol)
+        if getattr(connector, "market_data_degraded", False) is True:
+            return "MT5_HISTORY_UNAVAILABLE", {}
+        if source.empty:
+            return "NO_CANDLES", {}
+        last = pd.Timestamp(context.last_closed_candle)
+        newest = source["time"].iloc[-1]
+        if newest + pd.Timedelta(minutes=self._timeframe_minutes(context.timeframe)) > pd.Timestamp(_utc_now()) + pd.Timedelta(seconds=5):
+            return "UNCLOSED_OR_FUTURE_CANDLE", {}
+        if newest <= last:
+            return "NO_NEWER_CANDLE", {}   # MT5 may still be finishing the disputed candle
+        bars = context.engine._bars
+        if len(source) < 0.9 * min(len(bars), self._full_fetch_bars(context)):
+            return "MT5_HISTORY_TOO_SHORT", {"candles": len(source), "held": len(bars)}
+        fresh = {row["time"]: row for _, row in source[source["time"] >= pd.Timestamp(bars[-min(len(bars), RELOAD_COMPARE_BARS + 1)].timestamp)].iterrows()}
+        if last not in fresh or self._prices(fresh[last]) != context.refused_candle:
+            return "CANDLE_STILL_CHANGING", {}
+        earlier = [bar for bar in bars[-RELOAD_COMPARE_BARS - 1:-1] if pd.Timestamp(bar.timestamp) >= source["time"].iloc[0]]
+        matching = sum(1 for bar in earlier if (row := fresh.get(pd.Timestamp(bar.timestamp))) is not None and self._same_prices(row, bar))
+        compared = {"compared": len(earlier), "matching": matching}
+        if len(earlier) < RELOAD_MIN_COMPARED:
+            return "TOO_FEW_CANDLES_TO_COMPARE", compared
+        if matching < RELOAD_MIN_MATCH * len(earlier):
+            return "HISTORY_DIFFERS", compared
+        return None, compared
+
+    def _rebuild_engine(self, context: LiveContext, source: pd.DataFrame) -> None:
+        """Build the engine again from ``source``, exactly as a restart of the bot does for this context: every zone in it
+        is history (never sent as a new order), and the broker keeps its orders, positions and stops. On any error the
+        old engine stays."""
+        names = ("engine", "last_closed_candle", "bootstrapped", "event_cursor", "event_failures", "candidate_cursor", "historical_active_trades")
+        before = {name: getattr(context, name) for name in names}
+        parameters = self.__dict__.get("_context_parameters", {}).get(context.key) or context.engine.parameters
+        try:
+            context.engine = LiveLebPrimeEngine(copy.deepcopy(parameters), symbol=context.logical_symbol, timeframe=context.timeframe)
+            context.last_closed_candle, context.bootstrapped = None, False
+            context.event_cursor = context.event_failures = context.candidate_cursor = 0
+            self._replay_candles(context, source, execute_new=False, execution_block_reason="HISTORICAL_REPLAY")
+        except Exception:
+            for name, value in before.items():
+                setattr(context, name, value)
+            raise
 
     def process_closed_candle(self, context_key: str, candle: Candle, *, execute: bool = True) -> None:
         """Process one known-closed candle; useful for runtime adapters and tests."""
@@ -1969,8 +2119,8 @@ class LebPrimeLiveService:
         max_age = int(self._strategy_config().get("max_pending_minutes", 0) or 0)
         restored = 0
         for context in self.contexts.values():
-            if not context.bootstrapped or context.status != "HEALTHY":
-                continue
+            if not context.bootstrapped or context.status != "HEALTHY" or context.refused_since is not None:
+                continue   # refused candles: the engine does not know whether price has already touched its zones
             for zone in context.engine.zones():
                 if zone.terminal_state or zone.activated_bar_index is not None:
                     continue
@@ -3006,7 +3156,14 @@ class LebPrimeLiveService:
             }
         )
 
+    def _persist_context_safely(self, context: LiveContext, now: datetime) -> None:
+        try:
+            self._persist_context(context, now)
+        except Exception as exc:   # full disk: a status row must not end the scan and leave open trades unmanaged
+            self._log("lebprime_context_persist_failed", {"context": context.key, "error": str(exc)}, level="ERROR")
+
     def _persist_context(self, context: LiveContext, now: datetime) -> None:
+        alert = self._candle_alert(context, now)
         metrics = context.engine.metrics()
         self.repository.upsert_context(
             {
@@ -3014,7 +3171,7 @@ class LebPrimeLiveService:
                 "logical_symbol": context.logical_symbol,
                 "mt5_symbol": context.mt5_symbol,
                 "timeframe": context.timeframe,
-                "status": context.status,
+                "status": "ERROR" if alert else context.status,
                 "last_closed_candle": context.last_closed_candle,
                 "last_scan_time": context.last_scan_time,
                 "candidate_count": len(context.engine._candidate_diagnostics),
@@ -3023,7 +3180,7 @@ class LebPrimeLiveService:
                 "active_trades": metrics.get("active_trades", 0),
                 "historical_active_trades": context.historical_active_trades,
                 "realtime_activations": context.realtime_activations,
-                "last_error": context.last_error or context.last_execution_error,
+                "last_error": alert or context.last_error or context.last_execution_error,
                 "heartbeat": context.heartbeat,
                 "updated_at": now.isoformat(),
             }
