@@ -411,13 +411,16 @@ class LebPrimeLiveRepository:
                 "realtime_activated_trades": connection.execute("SELECT COUNT(*) FROM lebprime_broker_entries WHERE broker_status = 'FILLED' AND historical = 0").fetchone()[0],
                 "duplicate_suppressed_zones": connection.execute("SELECT COUNT(*) FROM lebprime_live_zones WHERE execution_status = 'DUPLICATE_SUPPRESSED'").fetchone()[0],
             }
+            broker_pending_by_symbol = {row[0]: row[1] for row in connection.execute(
+                "SELECT logical_symbol, COUNT(*) FROM lebprime_broker_entries WHERE broker_status IN ('PLACING','PENDING') GROUP BY logical_symbol"
+            ).fetchall()}
             broker_entries = [dict(row) for row in connection.execute(
                 "SELECT * FROM lebprime_broker_entries WHERE broker_status IN ('PLACING','PENDING','FILLED','REJECTED_BY_BROKER','BLOCKED_PRECHECK','RISK_BLOCKED','NOT_PLACED') ORDER BY updated_at DESC LIMIT 200"
             ).fetchall()]
             spread_status = [dict(row) for row in connection.execute(
                 "SELECT * FROM lebprime_spread_status ORDER BY logical_symbol"
             ).fetchall()]
-        return {"contexts": contexts, "broker_entries": broker_entries, "spread_status": spread_status, "runtime_state": self.runtime_state(), **counts}
+        return {"contexts": contexts, "broker_entries": broker_entries, "spread_status": spread_status, "runtime_state": self.runtime_state(), "broker_pending_by_symbol": broker_pending_by_symbol, **counts}
 
     def events_for_zone(self, zone_id: str) -> list[dict[str, Any]]:
         with self._lock, self._connect() as connection:

@@ -107,6 +107,9 @@ class TradingBot:
         self.trade_journal = TradeJournalService(self.base_dir, self.database, self.logger, self.config)
         self.state_manager.logger = self.logger
         self.config_manager = ConfigManager(self.base_dir)
+        settings_problems = self.config_manager.startup_problems()
+        if settings_problems:  # log only: the bot keeps running with the settings it has
+            self.logger.structured("settings_need_attention", {"problems": settings_problems}, level="WARNING")
         self.audit_service = AuditService(self.database, self.base_dir)
         self.dashboard_data = DashboardDataService(self.base_dir, self.database)
         self.bot_control_service = BotControlService(self.base_dir, self.config_manager, self.control_state, self.audit_service)

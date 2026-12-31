@@ -8,7 +8,38 @@ from pathlib import Path
 from typing import Any
 
 from trading_bot.core.execution_mode import apply_execution_mode_to_config, dashboard_mode_options
+from services.settings_check import settings_problems
 from utils import ensure_directory, load_json, load_runtime_config, normalize_trading_mode, save_json_atomic, utc_now
+
+
+# Values that come from the server's environment and that no page needs.  The runtime
+# config repeats them under broker.mt5 and integrations.telegram, so they go by name.
+SECRET_KEYS = frozenset({"password", "bot_token", "chat_id"})
+
+
+def without_secrets(value: Any) -> Any:
+    """Copy of a config with every password, bot token and chat id set to None."""
+    if isinstance(value, dict):
+        return {key: None if key in SECRET_KEYS else without_secrets(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [without_secrets(item) for item in value]
+    return value
+
+
+def keep_secrets(config: dict[str, Any], previous: dict[str, Any]) -> None:
+    """Put back secrets that ``previous`` holds and ``config`` lost, because the page never sees them."""
+    for key, old in previous.items():
+        if key in SECRET_KEYS:
+            if old not in (None, "") and config.get(key) in (None, ""):
+                config[key] = old
+        elif isinstance(old, dict):
+            if key not in config:
+                kept: dict[str, Any] = {}
+                keep_secrets(kept, old)
+                if kept:
+                    config[key] = kept
+            elif isinstance(config[key], dict):
+                keep_secrets(config[key], old)
 
 
 class ConfigManager:
@@ -78,14 +109,19 @@ class ConfigManager:
 
     def save(self, config: dict[str, Any], actor: str = "dashboard", reason: str = "config_update") -> dict[str, Any]:
         """Persist config with backup and rollback protection."""
-        backup_path = self.create_backup()
         previous = self.load_raw()
+        keep_secrets(config, previous)
+        self._refuse_bad_changes(config)
+        backup_path = self.create_backup()
         save_json_atomic(self.config_path, config)
         try:
             validated = load_runtime_config(self.base_dir, require_mt5_credentials=False, apply_mode_env_override=False)
         except Exception:
             save_json_atomic(self.config_path, previous)
             raise
+        # ``validated`` also holds the passwords and tokens from the environment: keep
+        # them out of the storage copy and of the reply sent to the browser.
+        validated = without_secrets(validated)
         save_json_atomic(self.shadow_config_path, validated)
         return {
             "ok": True,
@@ -95,6 +131,27 @@ class ConfigManager:
             "reason": reason,
             "config": validated,
         }
+
+    def _settings_problems(self, config: dict[str, Any], previous: dict[str, Any] | None) -> list[str]:
+        try:
+            defaults = self.load_runtime()
+        except Exception:  # a broken file on disk must stay repairable from the dashboard
+            defaults = {}
+        return settings_problems(config, previous, defaults)
+
+    def _refuse_bad_changes(self, config: dict[str, Any]) -> None:
+        """Refuse values that make no sense, but only where this request changes them."""
+        problems = self._settings_problems(config, self.load_raw())
+        if problems:
+            more = f" (and {len(problems) - 5} more)" if len(problems) > 5 else ""
+            raise ValueError("Settings not saved: " + "; ".join(problems[:5]) + more)
+
+    def startup_problems(self) -> list[str]:
+        """Problems in the file on disk, for the log only: the bot keeps running with it."""
+        try:
+            return self._settings_problems(self.load_raw(), None)
+        except Exception as exc:
+            return [f"settings check could not run: {exc}"]
 
     def create_backup(self) -> Path:
         """Create a timestamped backup before overwriting config."""
@@ -107,6 +164,8 @@ class ConfigManager:
         """Apply nested updates onto the current raw config."""
         merged = copy.deepcopy(self.load_raw())
         self._deep_merge(merged, updates)
+        keep_secrets(merged, self.load_raw())
+        self._refuse_bad_changes(merged)
         self._normalize(merged)
         return merged
 
@@ -152,19 +211,30 @@ class ConfigManager:
         }
 
     def export(self) -> str:
-        """Return the current raw config as JSON text."""
-        return json.dumps(self.load_raw(), indent=4)
+        """Return the current raw config as JSON text, without secrets (an import keeps the saved ones)."""
+        return json.dumps(without_secrets(self.load_raw()), indent=4)
 
     def import_text(self, payload: str) -> dict[str, Any]:
         """Parse imported JSON config text."""
-        parsed = json.loads(payload)
+        try:
+            parsed = json.loads(payload)
+        except ValueError as exc:
+            raise ValueError(f"Imported config is not valid JSON: {exc}") from exc
         if not isinstance(parsed, dict):
             raise ValueError("Imported config must be a JSON object")
+        if not parsed:
+            raise ValueError("Imported config is empty")
+        keep_secrets(parsed, self.load_raw())
+        self._refuse_bad_changes(parsed)
         self._normalize(parsed)
         return parsed
 
     def dashboard_view(self) -> dict[str, Any]:
-        """Return a dashboard-friendly config payload."""
+        """Return a dashboard-friendly config payload without secrets."""
+        return without_secrets(self.internal_view())
+
+    def internal_view(self) -> dict[str, Any]:
+        """Same payload with the MT5 and Telegram secrets, for code on the server only."""
         config = self.load_runtime()
         config, resolved_mode = apply_execution_mode_to_config(config, apply_legacy_strategy_controls=False)
         strategy_cfg = config.setdefault("strategy", {})
@@ -430,6 +500,7 @@ class ConfigManager:
             if lebprime_mode not in {"DRY", "LIVE"}:
                 raise ValueError("lebprime_v3_4_0.execution_mode must be DRY or LIVE")
             from services.lebprime_live.symbols import ACCEPTED_SYMBOL_NAMES, DEFAULT_SYMBOLS, SYMBOLS as LEBPRIME_SYMBOLS
+            from services.lebprime_live.timeframes import TIMEFRAMES as LEBPRIME_ALL_TIMEFRAMES
 
             lebprime_symbols = lebprime_cfg.get("symbols", list(DEFAULT_SYMBOLS))
             lebprime_timeframes = lebprime_cfg.get("timeframes", ["M1", "M3", "M5", "M15", "M30", "M45"])
@@ -438,7 +509,7 @@ class ConfigManager:
             if not isinstance(lebprime_timeframes, list) or not lebprime_timeframes:
                 raise ValueError("lebprime_v3_4_0.timeframes must contain at least one timeframe")
             invalid_symbols = sorted({str(item).upper() for item in lebprime_symbols} - set(LEBPRIME_SYMBOLS))
-            invalid_timeframes = sorted({str(item).upper() for item in lebprime_timeframes} - {"M1", "M3", "M5", "M15", "M30", "M45"})
+            invalid_timeframes = sorted({str(item).upper() for item in lebprime_timeframes} - set(LEBPRIME_ALL_TIMEFRAMES))
             if invalid_symbols:
                 raise ValueError(f"Unsupported lebprime_v3_4_0 symbols: {', '.join(invalid_symbols)}")
             if invalid_timeframes:
@@ -574,4 +645,6 @@ class ConfigManager:
                 self._walk_diff(next_path, before.get(key), after.get(key), changes)
             return
         if before != after:
-            changes.append({"path": path, "before": before, "after": after})
+            if path.rsplit(".", 1)[-1] in SECRET_KEYS:
+                before, after = "(hidden)", "(hidden)"
+            changes.append({"path": path, "before": without_secrets(before), "after": without_secrets(after)})
