@@ -124,6 +124,7 @@ c. **Demo execution:** `sudo lebprime-ctl gate enabled`, then resume execution f
   turn off Telegram polling there. Then set `TELEGRAM_REMOTE_CONTROL_ENABLED=1` on the VPS if you use it and
   restart the dashboard and bot. Only one machine may poll Telegram and only one may trade the account.
 * Enable backups: fill `/etc/lebprime/backup.env`, `sudo systemctl enable --now lebprime-backup.timer`.
+  The stack target does not start this timer: it runs, also after a reboot, only once you enable it.
 * Going live (a separate decision, not part of this plan): new `LEBPRIME_MT5_EXPECTED_LOGIN`,
   `LEBPRIME_GATEWAY_DEMO_ONLY=0`, and the same phase 6 steps again.
 
