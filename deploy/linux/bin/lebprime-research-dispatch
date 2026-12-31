@@ -7,17 +7,23 @@
 # so the request content is parsed by the sandboxed job (as lebprime, no secrets), never by root.
 # One test at a time. A "cancel" file in the folder stops a running test or drops a queued one.
 # Root keeps its own bookkeeping in /var/lib/lebprime-dispatch (root-owned, readable by the dashboard).
+# Finished tests stay in the queue folder (thousands of them), so the loops below must not start a program
+# per folder: use only bash built-ins there (${dir##*/}, not basename).
 set -euo pipefail
-QUEUE=/var/lib/lebprime/reports/dashboard_tests
-STATE=/var/lib/lebprime-dispatch
+QUEUE="${LEBPRIME_DISPATCH_QUEUE:-/var/lib/lebprime/reports/dashboard_tests}"   # the overrides are for tests
+STATE="${LEBPRIME_DISPATCH_STATE:-/var/lib/lebprime-dispatch}"
+RESEARCH="${LEBPRIME_DISPATCH_RESEARCH:-/opt/lebprime/deploy/bin/lebprime-research}"
 SCRIPT=/opt/lebprime/app/scripts/strategy_test.py
-install -d -m 755 -o root -g root "$STATE"
+MAX_START_TRIES=3
+[[ -d "$STATE" ]] || install -d -m 755 -o root -g root "$STATE"
 [[ -d "$QUEUE" && ! -L "$QUEUE" ]] || exit 0
+exec 9<"$STATE"
+flock -n 9 || exit 0  # another dispatcher (e.g. started by hand) is working: never start two tests
 
 running=""
 for f in "$STATE"/*.unit; do
   [[ -e "$f" ]] || continue
-  id=$(basename "$f" .unit); unit=$(<"$f")
+  id=${f##*/}; id=${id%.unit}; unit=$(<"$f")
   [[ "$unit" =~ ^lebprime-research-[0-9]{8}-[0-9]{6}$ ]] || { rm -f "$f"; continue; }
   if systemctl is-active --quiet "$unit"; then
     if [[ -e "$QUEUE/$id/cancel" ]]; then
@@ -35,14 +41,22 @@ done
 [[ -z "$running" ]] || exit 0
 
 for dir in "$QUEUE"/*; do
-  id=$(basename "$dir")
+  id=${dir##*/}
+  [[ -e "$STATE/$id.done" ]] && continue  # first, because almost every folder is a finished test
   [[ "$id" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$ ]] || continue
   [[ -d "$dir" && ! -L "$dir" && -f "$dir/request.json" && ! -L "$dir/request.json" ]] || continue
-  [[ -e "$STATE/$id.done" || -e "$STATE/$id.unit" ]] && continue
+  [[ -e "$STATE/$id.unit" ]] && continue
   if [[ -e "$dir/cancel" ]]; then echo "canceled $(date -u +%FT%TZ)" > "$STATE/$id.done"; continue; fi
-  out=$(/opt/lebprime/deploy/bin/lebprime-research --detach /opt/lebprime/venv/bin/python "$SCRIPT" "$dir")
+  out=$("$RESEARCH" --detach /opt/lebprime/venv/bin/python "$SCRIPT" "$dir") || out=""
   unit=$(sed -n 's/^started \(lebprime-research-[0-9]\{8\}-[0-9]\{6\}\)\..*/\1/p' <<<"$out")
-  if [[ -n "$unit" ]]; then echo "$unit" > "$STATE/$id.unit"; else echo "start_failed $(date -u +%FT%TZ)" > "$STATE/$id.done"; fi
+  if [[ -n "$unit" ]]; then
+    echo "$unit" > "$STATE/$id.unit"; rm -f "$STATE/$id.tries"
+  else  # try again on the next runs, then give up on this test so it cannot block the ones behind it
+    tries=0; [[ -f "$STATE/$id.tries" ]] && tries=$(<"$STATE/$id.tries")
+    [[ "$tries" =~ ^[0-9]$ ]] || tries=0
+    if (( ++tries < MAX_START_TRIES )); then echo "$tries" > "$STATE/$id.tries"
+    else echo "start_failed $(date -u +%FT%TZ)" > "$STATE/$id.done"; rm -f "$STATE/$id.tries"; fi
+  fi
   logger -t lebprime-research-dispatch "dashboard test $id -> ${unit:-start failed}"
   exit 0  # one at a time; unit names are per-second, so never start two in one run
 done
