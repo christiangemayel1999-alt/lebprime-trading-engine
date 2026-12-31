@@ -704,7 +704,7 @@
         document.getElementById("section-overview").innerHTML = `
             <div class="section-grid mb-4">
                 ${metric("Execution", control.execution_paused ? "Paused" : "Not paused", !control.execution_paused)}
-                ${metric("Pending LIMITs", live.pending_orders ?? "—")}
+                ${metric("Pending orders at broker", live.broker_order_count ?? "—")}
                 ${metric("Active trades", live.active_positions ?? "—")}
                 ${metric("Today · MT5 net P&L", summary.today_pnl == null ? "Unavailable" : `$${num(summary.today_pnl).toFixed(2)}`)}
             </div>
@@ -714,10 +714,12 @@
                 const spread = asArray(live.spread_status).find(r => r.logical_symbol === symbol.key || r.broker_symbol === symbol.broker);
                 const enabledSymbols = asArray(live.symbols);
                 const notEnabled = !rows.length && enabledSymbols.length > 0 && !enabledSymbols.includes(symbol.key) && !enabledSymbols.includes(symbol.broker);
-                return `<article class="market-card"><div class="d-flex justify-content-between"><h3>${esc(symbol.broker)}</h3>${badge(rows.some(r => r.status === "ERROR") ? "Check context" : rows.length ? "Monitoring" : notEnabled ? "Not enabled" : "Awaiting data", rows.length ? "info" : "secondary")}</div><p>${esc(symbol.name)}</p>${notEnabled ? `<p class="small text-secondary">Not traded by the strategy. Turn it on under Strategies → Symbols.</p>` : ""}<dl><dt>Contexts</dt><dd>${rows.length}</dd><dt>Pending LIMITs</dt><dd>${rows.reduce((n,r)=>n+num(r.pending_limits),0)}</dd><dt>Active trades</dt><dd>${rows.reduce((n,r)=>n+num(r.active_trades),0)}</dd><dt>Spread / limit</dt><dd>${spread ? `${esc(spread.spread_points)} / ${esc(spread.max_spread_points)}` : "Unavailable"}</dd></dl>${rows.map(r=>`<div class="small">${esc(r.timeframe)} · ${esc(r.status)} ${r.last_error ? esc(r.last_error) : ""}</div>`).join("")}</article>`;
+                return `<article class="market-card"><div class="d-flex justify-content-between"><h3>${esc(symbol.broker)}</h3>${badge(rows.some(r => r.status === "ERROR") ? "Check context" : rows.length ? "Monitoring" : notEnabled ? "Not enabled" : "Awaiting data", rows.length ? "info" : "secondary")}</div><p>${esc(symbol.name)}</p>${notEnabled ? `<p class="small text-secondary">Not traded by the strategy. Turn it on under Strategies → Symbols.</p>` : ""}<dl><dt>Contexts</dt><dd>${rows.length}</dd><dt>Pending orders at broker</dt><dd>${live.broker_pending_by_symbol ? num(asObject(live.broker_pending_by_symbol)[symbol.key]) : "—"}</dd><dt>Strategy zones waiting</dt><dd>${rows.reduce((n,r)=>n+num(r.pending_limits),0)}</dd><dt>Active trades</dt><dd>${rows.reduce((n,r)=>n+num(r.active_trades),0)}</dd><dt>Spread / limit</dt><dd>${spread ? `${esc(spread.spread_points)} / ${esc(spread.max_spread_points)}` : "Unavailable"}</dd></dl>${rows.map(r=>`<div class="small">${esc(r.timeframe)} · ${esc(r.status)} ${r.last_error ? esc(r.last_error) : ""}</div>`).join("")}</article>`;
             }).join("")}</div></div></div>
             <div class="card mt-3"><div class="card-body"><h2 class="h5">Broker trade summary</h2>${state.lebprimeTrades?.ok === false ? `<p>${esc(state.lebprimeTrades.message)}</p>` : lebprimeTradeSummaryCards(summary)}<div class="small text-secondary">Heartbeat ${formatTime(control.runtime?.heartbeat_at)}</div></div></div>`;
     }
+
+    const LEBPRIME_TIMEFRAMES = ["M1", "M3", "M5", "M15", "M30", "M45", "H1"];
 
     function lebprimeConfigDraft() {
         const source = asObject(state.config.lebprime_v3_4_0);
@@ -755,7 +757,11 @@
             enabled: on("lebprime-live-enabled"),
             execution_mode: val("lebprime-live-mode") || "DRY",
             symbols: Array.from(document.querySelectorAll("[data-lebprime-symbol]:checked")).map((node) => node.dataset.lebprimeSymbol),
-            timeframes: Array.from(document.querySelectorAll("[data-lebprime-timeframe]:checked")).map((node) => node.dataset.lebprimeTimeframe),
+            // A saved timeframe this page has no box for is kept, never dropped silently.
+            timeframes: [
+                ...Array.from(document.querySelectorAll("[data-lebprime-timeframe]:checked")).map((node) => node.dataset.lebprimeTimeframe),
+                ...baseline.timeframes.filter((timeframe) => !LEBPRIME_TIMEFRAMES.includes(timeframe)),
+            ],
             bars_to_fetch: val("lebprime-bars"),
             max_spread_points: val("lebprime-spread"),
             max_spread_points_by_symbol: {
@@ -819,7 +825,7 @@
                         <div class="col-md-2"><label class="form-label small text-secondary" for="lebprime-live-enabled">Enabled</label><div><input type="checkbox" id="lebprime-live-enabled"></div></div>
                         <div class="col-md-2"><label class="form-label small text-secondary" for="lebprime-live-mode">Execution</label><select class="form-select" id="lebprime-live-mode"><option value="DRY">DRY</option><option value="LIVE">LIVE DEMO</option></select></div>
                         <div class="col-md-4"><div class="form-label small text-secondary">Symbols</div><div class="d-flex flex-wrap gap-3">${lebprimeSymbolCheckboxes()}</div></div>
-                        <div class="col-md-4"><div class="form-label small text-secondary">Timeframes</div><div class="d-flex flex-wrap gap-3">${["M1", "M3", "M5", "M15", "M30", "M45"].map((timeframe) => `<label class="form-check-label"><input class="form-check-input me-1" type="checkbox" data-lebprime-timeframe="${timeframe}">${timeframe}</label>`).join("")}</div></div>
+                        <div class="col-md-4"><div class="form-label small text-secondary">Timeframes</div><div class="d-flex flex-wrap gap-3">${LEBPRIME_TIMEFRAMES.map((timeframe) => `<label class="form-check-label"><input class="form-check-input me-1" type="checkbox" data-lebprime-timeframe="${timeframe}">${timeframe}</label>`).join("")}</div></div>
                     </div>
                     <div class="row g-3 mb-3">
                         <div class="col-6 col-lg-2">${field("lebprime-bars", "Bars To Fetch", "", "number", "1")}</div>

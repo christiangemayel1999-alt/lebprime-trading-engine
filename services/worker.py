@@ -34,7 +34,7 @@ class WorkerService:
         self.poll_interval_seconds = float(poll_interval_seconds)
         self.heartbeat_stale_seconds = int(heartbeat_stale_seconds)
         self.config_manager = ConfigManager(self.base_dir)
-        runtime_cfg = self.config_manager.dashboard_view()
+        runtime_cfg = self.config_manager.internal_view()
         self.database = DatabaseService(self.base_dir / runtime_cfg["storage"]["database_path"])
         self.indicator_lab_service = IndicatorLabService(self.base_dir, self.database, runtime_cfg)
         self.job_service = JobService(

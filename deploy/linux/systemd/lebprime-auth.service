@@ -14,6 +14,9 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+# /var/lib/lebprime-auth keeps the list of logged-out sessions
+StateDirectory=lebprime-auth
+StateDirectoryMode=0700
 ReadOnlyPaths=/etc/lebprime/auth.json
 MemoryMax=200M
 

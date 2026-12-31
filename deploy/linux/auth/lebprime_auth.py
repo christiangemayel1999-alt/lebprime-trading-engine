@@ -38,6 +38,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 CONFIG = Path(os.environ.get("LEBPRIME_AUTH_CONFIG", "/etc/lebprime/auth.json"))
 INITIAL = Path(os.environ.get("LEBPRIME_AUTH_INITIAL", "/etc/lebprime/auth-initial.txt"))
+REVOKED_PATH = Path(os.environ.get("LEBPRIME_AUTH_REVOKED") or Path(os.environ.get("STATE_DIRECTORY") or CONFIG.parent) / "auth-revoked.json")
 BIND = os.environ.get("LEBPRIME_AUTH_BIND", "127.0.0.1")
 PORT = int(os.environ.get("LEBPRIME_AUTH_PORT", "8601"))
 COOKIE = "lp_session"
@@ -110,8 +111,46 @@ def make_session(cfg: dict, username: str) -> str:
     return f"{payload}.{sig}"
 
 
+class RevokedSessions:
+    """Logged-out cookies, refused until they would have expired. Kept in a small file so a restart
+    of the gate does not bring them back; without a writable folder they are kept in memory only."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+        try:
+            self.until = {str(k): float(v) for k, v in json.loads(path.read_text(encoding="utf-8")).items()}
+        except (OSError, ValueError, AttributeError, TypeError):
+            self.until = {}
+
+    @staticmethod
+    def key(token: str) -> str:
+        return hashlib.sha256(token.encode(errors="replace")).hexdigest()
+
+    def contains(self, token: str) -> bool:
+        with self.lock:
+            return self.until.get(self.key(token), 0.0) > time.time()
+
+    def add(self, token: str) -> None:
+        now = time.time()
+        with self.lock:
+            self.until = {k: v for k, v in self.until.items() if v > now} | {self.key(token): now + SESSION_SECONDS + 60}
+            try:
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self.until), encoding="utf-8")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, self.path)
+            except OSError as exc:
+                log("auth_logout_not_saved", error=type(exc).__name__)
+
+
+REVOKED = RevokedSessions(REVOKED_PATH)
+
+
 def session_ok(cfg: dict, token: str) -> bool:
     try:
+        if REVOKED.contains(token):
+            return False
         payload, sig = token.split(".", 1)
         expected = hmac.new(bytes.fromhex(cfg["session_secret"]), payload.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected):
@@ -182,6 +221,9 @@ button{{margin-top:20px;width:100%;padding:11px;border:0;border-radius:8px;backg
 
 
 def safe_next(value: str) -> str:
+    """Only a path on this site: browsers read a backslash as "/" and drop tabs and line breaks."""
+    if any(ch == "\\" or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return "/"
     return value if value.startswith("/") and not value.startswith("//") and not value.startswith("/auth/") else "/"
 
 
@@ -241,6 +283,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         url = urlparse(self.path)
         if url.path == "/auth/logout":
+            token = self.cookie_token()
+            if session_ok(load_config(), token):  # only real sessions, so strangers cannot fill the list
+                REVOKED.add(token)
+                log("auth_logout", ip=self.client_ip())
             self.send(303, "", {"Location": "/auth/login", "Set-Cookie": f"{COOKIE}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict"})
             return
         if url.path != "/auth/login":

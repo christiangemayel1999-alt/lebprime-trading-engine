@@ -157,7 +157,11 @@ class ManualTradeService:
         magic = int(config["mt5"]["magic_number"])
         # Deal times are broker server time (epoch seconds); keep the requested window in that clock.
         since = (utc_now() - timedelta(days=max(1, int(days)))).timestamp() + offset_seconds
-        deals = [deal for deal in raw if int(getattr(deal, "magic", 0)) == magic and float(getattr(deal, "time", 0) or 0) >= since]
+        recent = [deal for deal in raw if float(getattr(deal, "time", 0) or 0) >= since]
+        # A position closed by hand in MT5 has a closing deal without the bot's magic number, so
+        # every deal of a position the bot opened counts.
+        ours = {int(getattr(deal, "position_id", 0) or 0) for deal in recent if int(getattr(deal, "magic", 0)) == magic}
+        deals = [deal for deal in recent if int(getattr(deal, "position_id", 0) or 0) in ours]
         rows = self.database._query_dataframe(
             "SELECT mt5_order_ticket, zone_id, context_key FROM lebprime_broker_entries WHERE mt5_order_ticket IS NOT NULL;", ()
         )

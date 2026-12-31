@@ -35,8 +35,10 @@ def test_final_strategy_page_contains_required_controls_and_metrics() -> None:
     symbol_list = source.split("const LEBPRIME_SYMBOLS = [", 1)[1].split("];", 1)[0]
     for broker_symbol in ("EURUSD", "XAUUSD", "US30", "USTEC", "WTI", "XAGUSD"):
         assert f'broker: "{broker_symbol}"' in symbol_list
-    for timeframe in ("M1", "M3", "M5", "M15", "M30", "M45"):
-        assert timeframe in editor
+    assert "LEBPRIME_TIMEFRAMES.map(" in editor
+    timeframe_list = source.split("const LEBPRIME_TIMEFRAMES = [", 1)[1].split("];", 1)[0]
+    for timeframe in ("M1", "M3", "M5", "M15", "M30", "M45", "H1"):
+        assert f'"{timeframe}"' in timeframe_list
     for metric in ("Families", "Pending Orders", "Broker Orders", "Open Positions", "Duplicate Suppressed"):
         assert metric in editor
     for column in ("Health", "Last Closed Candle", "Last Scan", "Candidates", "Live Zones", "Pending LIMITs", "Active Trades", "Last Error", "Heartbeat"):

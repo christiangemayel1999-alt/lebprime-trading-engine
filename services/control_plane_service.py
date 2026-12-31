@@ -7,7 +7,7 @@ from typing import Any
 
 from services.audit_service import AuditService
 from services.bot_control_service import BotControlService
-from services.config_manager import ConfigManager
+from services.config_manager import ConfigManager, without_secrets
 from services.control_state import ControlStateService
 from utils import utc_now
 
@@ -81,7 +81,12 @@ class ControlPlaneService:
         changes = self.config_manager.diff(before, after)
         apply_plan = self.config_manager.classify_changes(changes)
         if preview_only:
-            return {"ok": True, "preview_only": True, "changes": changes, "apply_plan": apply_plan, "config": after}
+            return {"ok": True, "preview_only": True, "changes": changes, "apply_plan": apply_plan, "config": without_secrets(after)}
+
+        requested_mode = str(after.get("bot", {}).get("trading_mode", "") or "").strip().upper()
+        if requested_mode == "LIVE" and "bot.trading_mode" in {change.get("path") for change in changes}:
+            # Persist the safety pause before the LIVE configuration write.
+            self.control_state.mark_command("live_mode_transition_pending", actor, execution_paused=True)
 
         result = self.config_manager.save(after, actor=actor, reason=reason)
         apply_record = {

@@ -69,6 +69,10 @@ class OperatorService:
         mode = str(trading_mode or "").strip().upper()
         if mode == "LIVE" and (confirmation_text or "").strip().upper() != "LIVE":
             raise ValueError("Type LIVE to confirm switching to live mode")
+        current = str(self.config_manager.load_raw().get("bot", {}).get("trading_mode", "") or "").strip().upper()
+        if mode == "LIVE" and current != "LIVE":
+            # Fail-safe ordering: pause is durable before the LIVE config write; Resume stays a separate step.
+            self.bot_control_service.control_state.mark_command("live_mode_transition_pending", actor, execution_paused=True)
         result = self._save_config_change(
             actor=actor,
             reason="mode_switch",

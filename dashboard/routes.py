@@ -44,7 +44,11 @@ def create_router(services: dict[str, Any], templates: Jinja2Templates) -> APIRo
     base_dir = Path(services["base_dir"])
 
     def assert_not_readonly() -> None:
-        config = config_manager.dashboard_view()
+        try:
+            config = config_manager.dashboard_view()
+        except Exception:  # a broken settings file must stay repairable from the dashboard
+            raw = config_manager.load_raw()
+            config = {"dashboard": raw.get("dashboard") if isinstance(raw.get("dashboard"), dict) else {}}
         if bool(config.get("dashboard", {}).get("readonly_mode", False)):
             raise HTTPException(status_code=403, detail="Dashboard is in readonly mode")
 
@@ -88,32 +92,43 @@ def create_router(services: dict[str, Any], templates: Jinja2Templates) -> APIRo
 
     @router.post("/api/config/preview")
     async def preview_config(payload: ConfigPatchRequest, _: None = Depends(dashboard_auth.dependency)) -> dict[str, Any]:
-        return control_plane.update_config(
-            actor=payload.actor,
-            updates=payload.updates,
-            reason=payload.reason,
-            target="config",
-            preview_only=True,
-        )
+        try:
+            return control_plane.update_config(
+                actor=payload.actor,
+                updates=payload.updates,
+                reason=payload.reason,
+                target="config",
+                preview_only=True,
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/api/config")
     async def update_config(payload: ConfigPatchRequest, _: None = Depends(dashboard_auth.dependency)) -> dict[str, Any]:
         assert_not_readonly()
-        return control_plane.update_config(
-            actor=payload.actor,
-            updates=payload.updates,
-            reason=payload.reason,
-            target="config",
-            preview_only=payload.preview_only,
-        )
+        try:
+            return control_plane.update_config(
+                actor=payload.actor,
+                updates=payload.updates,
+                reason=payload.reason,
+                target="config",
+                preview_only=payload.preview_only,
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/api/config/import")
     async def import_config(payload: RawConfigImportRequest, _: None = Depends(dashboard_auth.dependency)) -> dict[str, Any]:
         assert_not_readonly()
         before = config_manager.load_raw()
-        imported = config_manager.import_text(payload.config_json)
+        try:
+            imported = config_manager.import_text(payload.config_json)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         changes = config_manager.diff(before, imported)
         apply_plan = config_manager.classify_changes(changes)
+        if str(imported.get("bot", {}).get("trading_mode", "")).upper() == "LIVE" and "bot.trading_mode" in {change.get("path") for change in changes}:
+            control_state.mark_command("live_mode_transition_pending", payload.actor, execution_paused=True)
         result = config_manager.save(imported, actor=payload.actor, reason="config_import")
         audit_service.log_action(payload.actor, "config_import", "config.json", {"changes": changes, "apply_plan": apply_plan})
         if apply_plan["applied_immediately"]:
@@ -307,14 +322,17 @@ def create_router(services: dict[str, Any], templates: Jinja2Templates) -> APIRo
     async def get_lebprime_v3_4_0_status(_: None = Depends(dashboard_auth.dependency)) -> dict[str, Any]:
         if lebprime_live_service is None:
             return {"ok": False, "strategy": "lebprime_v3_4_0", "available": False}
-        lebprime_live_service.refresh_config(config_manager.dashboard_view())
+        lebprime_live_service.refresh_config(getattr(config_manager, "internal_view", config_manager.dashboard_view)())
         return {"ok": True, "available": True, **lebprime_live_service.status_snapshot()}
 
     @router.patch("/api/strategies/settings")
     @router.post("/api/strategies/settings")
     async def update_strategy_settings(payload: ConfigPatchRequest, _: None = Depends(dashboard_auth.dependency)) -> dict[str, Any]:
         assert_not_readonly()
-        return control_plane.update_config(actor=payload.actor, updates=payload.updates, reason=payload.reason, target="strategy", preview_only=payload.preview_only)
+        try:
+            return control_plane.update_config(actor=payload.actor, updates=payload.updates, reason=payload.reason, target="strategy", preview_only=payload.preview_only)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/api/risk")
     async def get_risk(_: None = Depends(dashboard_auth.dependency)) -> dict[str, Any]:
@@ -324,7 +342,10 @@ def create_router(services: dict[str, Any], templates: Jinja2Templates) -> APIRo
     @router.post("/api/risk/update")
     async def update_risk(payload: ConfigPatchRequest, _: None = Depends(dashboard_auth.dependency)) -> dict[str, Any]:
         assert_not_readonly()
-        return control_plane.update_config(actor=payload.actor, updates=payload.updates, reason=payload.reason, target="risk", preview_only=payload.preview_only)
+        try:
+            return control_plane.update_config(actor=payload.actor, updates=payload.updates, reason=payload.reason, target="risk", preview_only=payload.preview_only)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/api/execution")
     async def get_execution(_: None = Depends(dashboard_auth.dependency)) -> dict[str, Any]:
@@ -334,7 +355,10 @@ def create_router(services: dict[str, Any], templates: Jinja2Templates) -> APIRo
     @router.post("/api/execution/update")
     async def update_execution(payload: ConfigPatchRequest, _: None = Depends(dashboard_auth.dependency)) -> dict[str, Any]:
         assert_not_readonly()
-        return control_plane.update_config(actor=payload.actor, updates=payload.updates, reason=payload.reason, target="execution", preview_only=payload.preview_only)
+        try:
+            return control_plane.update_config(actor=payload.actor, updates=payload.updates, reason=payload.reason, target="execution", preview_only=payload.preview_only)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/api/logs")
     async def get_logs(
@@ -418,6 +442,10 @@ def create_router(services: dict[str, Any], templates: Jinja2Templates) -> APIRo
     @router.post("/api/control/close-all")
     def control_close_all(payload: ToggleRequest, _: None = Depends(dashboard_auth.dependency)) -> dict[str, Any]:
         assert_not_readonly()
+        # Manual closure uses its own connector. DRY_RUN is not permission to send broker requests.
+        cfg = config_manager.load_runtime()
+        if str(cfg.get("bot", {}).get("trading_mode", "")).upper() != "LIVE" or not cfg.get("bot", {}).get("allow_live_execution", False):
+            raise HTTPException(status_code=403, detail="Broker close-all is locked outside approved live execution")
         return manual_trade_service.close_all_positions(payload.actor, "dashboard")
 
     @router.get("/api/indicator-lab/datasets")
